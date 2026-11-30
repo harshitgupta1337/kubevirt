@@ -230,6 +230,117 @@ var _ = Describe("Template", func() {
 			})
 		})
 
+		Context("migration manifest preparation", func() {
+			var vmi *v1.VirtualMachineInstance
+			var migration *v1.VirtualMachineInstanceMigration
+			var sourcePod *k8sv1.Pod
+			var migrationContext *MigrationContext
+
+			BeforeEach(func() {
+				config, kvStore, svc = configFactory(defaultArch)
+				vmi = libvmi.New(libvmi.WithNamespace("default"), libvmi.WithCPUModel(v1.CPUModeHostModel))
+				migration = &v1.VirtualMachineInstanceMigration{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-migration", UID: "migration-uid"},
+				}
+				sourcePod = &k8sv1.Pod{}
+				migrationContext = &MigrationContext{
+					SourceNodeLabels: map[string]string{
+						v1.HostModelCPULabel + "Broadwell":       "true",
+						v1.HostModelRequiredFeaturesLabel + "ss": "true",
+						v1.CPUModelVendorLabel + IntelVendorName: "true",
+						"custom-stack.example/capability":        "supported",
+					},
+				}
+			})
+
+			It("should prepare migration selectors and metadata before applying configurators in order", func() {
+				vmi.Spec.NodeSelector = map[string]string{"placement": "vmi"}
+				migration.Spec.AddedNodeSelector = map[string]string{"placement": "migration", "extra": "true"}
+				originalContext := &MigrationContext{SourceNodeLabels: map[string]string{
+					v1.HostModelCPULabel + "Broadwell":       "true",
+					v1.HostModelRequiredFeaturesLabel + "ss": "true",
+					v1.CPUModelVendorLabel + IntelVendorName: "true",
+					"custom-stack.example/capability":        "supported",
+				}}
+				calls := 0
+				pod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, migrationContext,
+					func(pod *k8sv1.Pod) error {
+						Expect(pod.Labels).To(HaveKeyWithValue(v1.MigrationJobLabel, string(migration.UID)))
+						Expect(pod.Annotations).To(HaveKeyWithValue(v1.MigrationJobNameAnnotation, migration.Name))
+						Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("placement", "vmi"))
+						Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("extra", "true"))
+						Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(v1.SupportedHostModelMigrationCPU+"Broadwell", "true"))
+						Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(v1.CPUFeatureLabel+"ss", "true"))
+						Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(v1.CPUModelVendorLabel+IntelVendorName, "true"))
+						pod.Annotations["prepared"] = "true"
+						calls++
+						return nil
+					},
+					func(pod *k8sv1.Pod) error {
+						Expect(pod.Annotations).To(HaveKeyWithValue("prepared", "true"))
+						pod.Spec.Containers[0].Image = "custom-launcher"
+						calls++
+						return nil
+					},
+				)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(calls).To(Equal(2))
+				Expect(pod.Spec.Containers[0].Image).To(Equal("custom-launcher"))
+				Expect(migrationContext).To(Equal(originalContext))
+				Expect(vmi.Spec.NodeSelector).To(Equal(map[string]string{"placement": "vmi"}))
+				Expect(migration.Spec.AddedNodeSelector).To(Equal(map[string]string{"placement": "migration", "extra": "true"}))
+			})
+
+			It("should preserve established source Pod CPU requirements instead of adopting the current host model", func() {
+				migrationContext.SourcePodNodeSelectors = map[string]string{
+					v1.SupportedHostModelMigrationCPU + "Haswell": "true",
+					v1.CPUFeatureLabel + "original-feature":       "true",
+				}
+				pod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, migrationContext)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(v1.SupportedHostModelMigrationCPU+"Haswell", "true"))
+				Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(v1.CPUFeatureLabel+"original-feature", "true"))
+				Expect(pod.Spec.NodeSelector).ToNot(HaveKey(v1.SupportedHostModelMigrationCPU + "Broadwell"))
+				Expect(pod.Spec.NodeSelector).ToNot(HaveKey(v1.CPUFeatureLabel + "ss"))
+			})
+
+			It("should use transferred source labels rather than synthetic Pod selectors for a decentralized target", func() {
+				migration.Spec.Receive = &v1.VirtualMachineInstanceMigrationTarget{}
+				migrationContext.SourcePodNodeSelectors = map[string]string{
+					v1.SupportedHostModelMigrationCPU + "synthetic": "true",
+				}
+				pod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, migrationContext)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(v1.SupportedHostModelMigrationCPU+"Broadwell", "true"))
+				Expect(pod.Spec.NodeSelector).ToNot(HaveKey(v1.SupportedHostModelMigrationCPU + "synthetic"))
+			})
+
+			It("should return configurator errors without returning a partial Pod or running later configurators", func() {
+				configureErr := errors.New("manifest preparation failed")
+				pod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, migrationContext,
+					func(*k8sv1.Pod) error { return configureErr },
+					func(*k8sv1.Pod) error {
+						Fail("configurator after failure must not run")
+						return nil
+					},
+				)
+				Expect(err).To(MatchError(configureErr))
+				Expect(pod).To(BeNil())
+			})
+
+			It("should reject missing host-model labels before running configurators", func() {
+				delete(migrationContext.SourceNodeLabels, v1.HostModelCPULabel+"Broadwell")
+				pod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, migrationContext,
+					func(*k8sv1.Pod) error {
+						Fail("configurators must not run after CPU preparation fails")
+						return nil
+					},
+				)
+				Expect(err).To(MatchError(ContainSubstring("unable to locate host cpu model")))
+				Expect(pod).To(BeNil())
+			})
+		})
+
 		Context("CPU DRA resource claims", func() {
 			const (
 				computeContainerName = "compute"
@@ -374,7 +485,7 @@ var _ = Describe("Template", func() {
 						ResourceClaimName: new(dra.CPUResourceClaimName(vmiName)),
 					}))
 
-					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod, &MigrationContext{})
 					Expect(err).To(MatchError(ErrCPUsFromDRANotMigratable))
 				})
 
@@ -387,7 +498,7 @@ var _ = Describe("Template", func() {
 					Expect(err).ToNot(HaveOccurred())
 
 					config, kvStore, svc = configFactory(defaultArch)
-					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod, &MigrationContext{})
 					Expect(err).To(MatchError(ErrCPUsFromDRANotMigratable))
 				})
 
@@ -399,7 +510,7 @@ var _ = Describe("Template", func() {
 					Expect(err).ToNot(HaveOccurred())
 					Expect(sourcePod.Spec.ResourceClaims).To(BeEmpty())
 
-					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, &MigrationContext{})
 					Expect(err).ToNot(HaveOccurred())
 					Expect(targetPod.Spec.ResourceClaims).To(BeEmpty())
 					Expect(targetPod.Spec.Containers[0].Resources.Claims).To(BeEmpty())
@@ -417,7 +528,7 @@ var _ = Describe("Template", func() {
 					config, kvStore, svc = configFactory(defaultArch)
 					enableFeatureGate(featuregate.CPUsWithDRAGate)
 
-					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, &MigrationContext{})
 					Expect(err).ToNot(HaveOccurred())
 					Expect(targetPod.Spec.ResourceClaims).To(BeEmpty())
 					Expect(targetPod.Spec.Containers[0].Resources.Claims).To(BeEmpty())
@@ -4497,7 +4608,7 @@ var _ = Describe("Template", func() {
 				}
 
 				// Use RenderMigrationManifest to test the complete migration workflow
-				targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod)
+				targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, &MigrationContext{})
 				Expect(err).ToNot(HaveOccurred())
 				Expect(targetPod).ToNot(BeNil())
 
@@ -5558,7 +5669,7 @@ var _ = Describe("Template", func() {
 				vmi.Spec.Domain.Devices.TPM = &v1.TPMDevice{
 					Persistent: new(true),
 				}
-				pod, err := svc.RenderMigrationManifest(vmi, migration, &k8sv1.Pod{})
+				pod, err := svc.RenderMigrationManifest(vmi, migration, &k8sv1.Pod{}, &MigrationContext{})
 				Expect(err).ToNot(HaveOccurred())
 
 				expectStateMounts(pod)

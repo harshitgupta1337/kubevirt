@@ -366,9 +366,12 @@ func (t *TemplateService) RenderLaunchManifestNoVm(vmi *v1.VirtualMachineInstanc
 	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodTemporary, memoryOverhead)
 }
 
-func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance, migration *v1.VirtualMachineInstanceMigration, sourcePod *k8sv1.Pod) (*k8sv1.Pod, error) {
+func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance, migration *v1.VirtualMachineInstanceMigration, sourcePod *k8sv1.Pod, migrationContext *MigrationContext, configurators ...PodConfigurator) (*k8sv1.Pod, error) {
 	if drautil.PodCPUsFromDRA(sourcePod) {
 		return nil, ErrCPUsFromDRANotMigratable
+	}
+	if migrationContext == nil {
+		return nil, fmt.Errorf("migration rendering requires source context")
 	}
 
 	reproducibleImageIDs, err := containerdisk.ExtractImageIDsFromSourcePod(vmi, sourcePod, t.clusterConfig.IsFeatureGateEnabled(featuregate.ImageVolume))
@@ -389,7 +392,22 @@ func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance
 		return nil, err
 	}
 
-	return targetPod, err
+	nodeSelector := make(map[string]string)
+	maps.Copy(nodeSelector, migration.Spec.AddedNodeSelector)
+	maps.Copy(nodeSelector, targetPod.Spec.NodeSelector)
+	targetPod.Spec.NodeSelector = nodeSelector
+	targetPod.Labels[v1.MigrationJobLabel] = string(migration.UID)
+	targetPod.Annotations[v1.MigrationJobNameAnnotation] = migration.Name
+
+	if err := prepareMigrationCPUSelectors(vmi, migration, targetPod, migrationContext); err != nil {
+		return nil, err
+	}
+	for _, configure := range configurators {
+		if err := configure(targetPod); err != nil {
+			return nil, err
+		}
+	}
+	return targetPod, nil
 }
 
 func (t *TemplateService) RenderLaunchManifest(vmi *v1.VirtualMachineInstance) (*k8sv1.Pod, error) {

@@ -2968,6 +2968,20 @@ var _ = Describe("Migration watcher", func() {
 	})
 
 	Context("Migration target SELinux level", func() {
+		It("should not register creation expectations or create a Pod when manifest preparation fails", func() {
+			vmi := newVirtualMachine("testvmi", v1.Running)
+			vmi.Status.SelinuxContext = ""
+			migration := newMigration("testmigration", vmi.Name, v1.MigrationPending)
+			addNode(newNode(vmi.Status.NodeName))
+
+			err := controller.createTargetPod(migration, vmi, newSourcePodForVirtualMachine(vmi))
+			Expect(err).To(MatchError(ContainSubstring("SELinux context not set on VMI status")))
+			Expect(controller.podExpectations.AllPendingCreations()).To(BeZero())
+			pods, err := kubeClient.CoreV1().Pods(vmi.Namespace).List(context.Background(), metav1.ListOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(pods.Items).To(BeEmpty())
+		})
+
 		expectTargetPodWithSELinuxLevel := func(namespace string, uid types.UID, migrationUid types.UID, level string) {
 			pods, err := kubeClient.CoreV1().Pods(namespace).List(context.Background(), metav1.ListOptions{
 				LabelSelector: fmt.Sprintf("%s=%s,%s=%s", v1.MigrationJobLabel, string(migrationUid), v1.CreatedByLabel, string(uid)),
