@@ -21,7 +21,7 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: bash hack/vnc-screenshot.sh PORT [OUTPUT.png] [TIMEOUT_SECONDS]
+Usage: bash examples/boot-diagnostics/vnc-screenshot.sh PORT [OUTPUT.png] [TIMEOUT_SECONDS]
 
 Capture a PNG from a localhost VNC proxy. Defaults: screenshot.png, 30 seconds.
 The proxy must already be running; no keyboard or mouse events are sent.
@@ -36,7 +36,7 @@ In another terminal, start the proxy (keep it running):
     virtctl vnc cloudbuild00 --address=127.0.0.1 --port=5900 --proxy-only
 
 Then capture:
-    bash hack/vnc-screenshot.sh 5900 cloudbuild00.png
+    bash examples/boot-diagnostics/vnc-screenshot.sh 5900 cloudbuild00.png
 EOF
 }
 
