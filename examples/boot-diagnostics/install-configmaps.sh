@@ -23,6 +23,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 kubectl -n "$namespace" create configmap boot-diag-bootstrap \
   --from-file=run.sh="$script_dir/run.sh" \
   --from-file=collector.sh="$script_dir/collector.sh" \
+  --from-file=upload-artifacts.sh="$script_dir/upload-artifacts.sh" \
   --dry-run=client -o yaml | kubectl -n "$namespace" apply -f -
 kubectl -n "$namespace" create configmap boot-diag-screenshot \
   --from-file=vnc-screenshot.sh="$script_dir/vnc-screenshot.sh" \

@@ -1,4 +1,5 @@
 # Boot diagnostics prototype; deploy in the namespace containing the VMI.
+# Configure Azure storage below and create the boot-diag-azure Secret (see README).
 # Install the script ConfigMaps before applying this manifest:
 #   bash examples/boot-diagnostics/install-configmaps.sh default
 #   kubectl apply -f examples/boot-diagnostics/vnc-screenshot-pod.yaml
@@ -68,6 +69,10 @@ spec:
           value: "30"
         - name: KUBECONFIG
           value: /work/kubeconfig
+        - name: AZURE_STORAGE_ACCOUNT
+          value: "" # Required: your Azure public-cloud storage account name.
+        - name: AZURE_STORAGE_CONTAINER
+          value: boot-diagnostics
         - name: PATH
           value: /opt/vnc-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
       volumeMounts:
@@ -76,6 +81,9 @@ spec:
           readOnly: true
         - name: work
           mountPath: /work
+        - name: azure-blob
+          mountPath: /var/run/secrets/azure-blob
+          readOnly: true
   volumes:
     - name: scripts
       projected:
@@ -88,3 +96,10 @@ spec:
               name: boot-diag-console-logs
     - name: work
       emptyDir: {}
+    - name: azure-blob
+      secret:
+        secretName: boot-diag-azure
+        defaultMode: 0400
+        items:
+          - key: sas-token
+            path: sas-token
