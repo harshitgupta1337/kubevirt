@@ -105,6 +105,9 @@ The rendering code keeps CPU label rules separate from controller state reads.
 It then runs core `PodConfigurator` functions for affinity, SELinux, and test
 image overrides. Configurators must not read external state. A configurator
 error prevents Pod creation. The controller does not change the returned Pod.
+Common selector options cover user placement, architecture, and CPU manager
+use. Stack selector options cover CPU models, features, machine types, and
+runtime capabilities. The renderer preserves the existing merge order.
 
 ## Native Workloads
 
