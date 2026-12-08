@@ -489,7 +489,7 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		})
 	}
 
-	resourceRenderer, err := t.newResourceRenderer(vmi, memoryOverhead, cpusFromDRA)
+	resourceRenderer, err := t.newResourceRenderer(vmi, memoryOverhead, cpusFromDRA, t.inTreeStackDevices())
 	if err != nil {
 		return nil, err
 	}
@@ -1084,12 +1084,18 @@ func (t *TemplateService) newVolumeRenderer(vmi *v1.VirtualMachineInstance, imag
 	return volumeRenderer, nil
 }
 
-func (t *TemplateService) newResourceRenderer(vmi *v1.VirtualMachineInstance, memoryOverhead resource.Quantity, cpusFromDRA bool) (*ResourceRenderer, error) {
+func (t *TemplateService) inTreeStackDevices() []k8sv1.ResourceName {
+	if t.clusterConfig.AllowEmulation() {
+		return nil
+	}
+	return []k8sv1.ResourceName{ConstructHypervisorResourceName(t.launcherHypervisorResources)}
+}
+
+func (t *TemplateService) newResourceRenderer(vmi *v1.VirtualMachineInstance, memoryOverhead resource.Quantity, cpusFromDRA bool, stackDevices []k8sv1.ResourceName) (*ResourceRenderer, error) {
 	vmiResources := vmi.Spec.Domain.Resources
-	hypervisorResource := ConstructHypervisorResourceName(t.launcherHypervisorResources)
 	baseOptions := []ResourceRendererOption{
 		WithEphemeralStorageRequest(),
-		WithVirtualizationResources(getRequiredResources(vmi, hypervisorResource, t.clusterConfig.AllowEmulation())),
+		WithVirtualizationResources(getRequiredResources(vmi, stackDevices, t.clusterConfig.AllowEmulation())),
 	}
 
 	if err := validatePermittedHostDevices(&vmi.Spec, t.clusterConfig); err != nil {

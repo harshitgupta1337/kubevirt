@@ -113,6 +113,9 @@ Separate runtime helpers add Libvirt volumes, backend-storage paths, and the
 Libvirt hugepage layout. These helpers keep the existing volume order.
 The stack memory helper applies the configured overhead ratio. The common
 memory helper then adds overhead from the extra calculators.
+Resource rendering accepts a list of stack devices. The in-tree helper
+supplies the current hypervisor device, or no device for emulation. Core
+still adds guest, network, and DRA resources.
 
 ## Native Workloads
 

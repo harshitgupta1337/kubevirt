@@ -212,6 +212,25 @@ var _ = Describe("Template", func() {
 	})
 
 	Describe("Rendering", func() {
+		It("renders all supplied stack devices without adding the default device", func() {
+			config, kvStore, svc = configFactory(defaultArch)
+			vmi := api.NewMinimalVMI("stack-devices")
+			devices := []k8sv1.ResourceName{"stack.example/first", "stack.example/second"}
+			renderer, err := svc.newResourceRenderer(vmi, resource.Quantity{}, false, devices)
+			Expect(err).NotTo(HaveOccurred())
+			for _, device := range devices {
+				Expect(renderer.Limits()).To(HaveKeyWithValue(device, resource.MustParse("1")))
+			}
+			Expect(renderer.Limits()).NotTo(HaveKey(ConstructHypervisorResourceName(svc.launcherHypervisorResources)))
+
+			renderer, err = svc.newResourceRenderer(vmi, resource.Quantity{}, false, nil)
+			Expect(err).NotTo(HaveOccurred())
+			for _, device := range devices {
+				Expect(renderer.Limits()).NotTo(HaveKey(device))
+			}
+			Expect(renderer.Limits()).NotTo(HaveKey(ConstructHypervisorResourceName(svc.launcherHypervisorResources)))
+		})
+
 		It("keeps stack selectors out of common placement options", func() {
 			config, kvStore, svc = configFactory(defaultArch)
 			vmi := libvmi.New(libvmi.WithCPUModel("Broadwell"), libvmi.WithDedicatedCPUPlacement())
