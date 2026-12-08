@@ -73,6 +73,56 @@ var testHookSidecar = hooks.HookSidecar{
 	ResourceClaims:  []k8sv1.ResourceClaim{{Name: "test-claim", Request: "test-req"}},
 }
 
+var _ = Describe("Migration CPU rendering", func() {
+	It("keeps the established guest CPU requirements on later local migrations", func() {
+		vmi := libvmi.New(libvmi.WithCPUModel(v1.CPUModeHostModel))
+		source := MigrationContext{
+			SourceNodeLabels: map[string]string{
+				v1.HostModelCPULabel + "new-host": "true",
+				v1.CPUModelVendorLabel + "Intel":  "true",
+			},
+			SourcePodNodeSelectors: map[string]string{
+				v1.SupportedHostModelMigrationCPU + "original": "true",
+				v1.CPUFeatureLabel + "original-feature":        "true",
+			},
+		}
+		pod := &k8sv1.Pod{Spec: k8sv1.PodSpec{NodeSelector: map[string]string{}}}
+		Expect(PrepareMigrationCPUSelectors(vmi, &v1.VirtualMachineInstanceMigration{}, pod, source)).To(Succeed())
+		Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{
+			v1.SupportedHostModelMigrationCPU + "original": "true",
+			v1.CPUFeatureLabel + "original-feature":        "true",
+			v1.CPUModelVendorLabel + "Intel":               "true",
+		}))
+	})
+
+	It("derives decentralized requirements from transferred source labels", func() {
+		vmi := libvmi.New(libvmi.WithCPUModel(v1.CPUModeHostModel))
+		migration := &v1.VirtualMachineInstanceMigration{Spec: v1.VirtualMachineInstanceMigrationSpec{
+			Receive: &v1.VirtualMachineInstanceMigrationTarget{},
+		}}
+		source := MigrationContext{
+			SourceNodeLabels: map[string]string{
+				v1.HostModelCPULabel + "Broadwell":       "true",
+				v1.HostModelRequiredFeaturesLabel + "ss": "true",
+			},
+			SourcePodNodeSelectors: map[string]string{v1.SupportedHostModelMigrationCPU + "synthetic": "true"},
+		}
+		pod := &k8sv1.Pod{Spec: k8sv1.PodSpec{NodeSelector: map[string]string{}}}
+		Expect(PrepareMigrationCPUSelectors(vmi, migration, pod, source)).To(Succeed())
+		Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{
+			v1.SupportedHostModelMigrationCPU + "Broadwell": "true",
+			v1.CPUFeatureLabel + "ss":                       "true",
+		}))
+	})
+
+	It("rejects a missing initial host model", func() {
+		vmi := libvmi.New(libvmi.WithCPUModel(v1.CPUModeHostModel))
+		pod := &k8sv1.Pod{Spec: k8sv1.PodSpec{NodeSelector: map[string]string{}}}
+		Expect(PrepareMigrationCPUSelectors(vmi, &v1.VirtualMachineInstanceMigration{}, pod, MigrationContext{})).
+			To(MatchError(ContainSubstring("unable to locate host cpu model")))
+	})
+})
+
 var _ = Describe("Template", func() {
 	var configFactory func(string) (*virtconfig.ClusterConfig, cache.Store, *TemplateService)
 	var qemuGid int64 = 107

@@ -1009,44 +1009,12 @@ func (c *Controller) createTargetPod(migration *virtv1.VirtualMachineInstanceMig
 	templatePod.ObjectMeta.Labels[virtv1.MigrationJobLabel] = string(migration.UID)
 	templatePod.ObjectMeta.Annotations[virtv1.MigrationJobNameAnnotation] = migration.Name
 
-	// If cpu model is "host model" allow migration only to nodes that supports this cpu model
-	if cpu := vmi.Spec.Domain.CPU; cpu != nil && cpu.Model == virtv1.CPUModeHostModel {
-		var nodeSelectors map[string]string
-
-		if migration.IsDecentralizedTarget() {
-			nodeSelectors, err = getNodeSelectorsFromVMIMigrationSourceState(vmi.Status.MigrationState.SourceState)
-		} else {
-			node, err := c.getNodeForVMI(vmi)
-			if err != nil {
-				return err
-			}
-			nodeSelectors, err = prepareNodeSelectorForHostCpuModel(node, templatePod, sourcePod.Spec.NodeSelector)
-		}
-		if err != nil {
-			return err
-		}
-		maps.Copy(templatePod.Spec.NodeSelector, nodeSelectors)
+	source, err := c.migrationSourceContext(migration, vmi, sourcePod, templatePod)
+	if err != nil {
+		return err
 	}
-
-	// Ensure migration happens only between nodes with the same CPU vendor
-	// This prevents migrations between AMD and Intel nodes which are not supported
-	vendorLabelKey := getCPUVendorLabelKey(templatePod.Spec.NodeSelector)
-	if vendorLabelKey == "" {
-		var sourceLabels map[string]string
-		if migration.IsDecentralizedTarget() {
-			sourceLabels = vmi.Status.MigrationState.SourceState.NodeSelectors
-		} else {
-			node, err := c.getNodeForVMI(vmi)
-			if err != nil {
-				return err
-			}
-			sourceLabels = node.Labels
-		}
-
-		vendorLabelKey = getCPUVendorLabelKey(sourceLabels)
-		if vendorLabelKey != "" {
-			templatePod.Spec.NodeSelector[vendorLabelKey] = "true"
-		}
+	if err := services.PrepareMigrationCPUSelectors(vmi, migration, templatePod, source); err != nil {
+		return err
 	}
 
 	// Don't migrate off a node running the desired virt-handler image onto
@@ -2578,66 +2546,22 @@ func (c *Controller) alertIfHostModelIsUnschedulable(vmi *virtv1.VirtualMachineI
 	}
 }
 
-func getNodeSelectorsFromVMIMigrationSourceState(sourceState *virtv1.VirtualMachineInstanceMigrationSourceState) (map[string]string, error) {
-	result, nodeSelectorKeyForHostModel, err := getHostCpuModelFromMap(sourceState.NodeSelectors)
-	if err != nil {
-		return nil, err
+func (c *Controller) migrationSourceContext(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance, sourcePod, targetPod *k8sv1.Pod) (services.MigrationContext, error) {
+	source := services.MigrationContext{}
+	if migration.IsDecentralizedTarget() {
+		source.SourceNodeLabels = maps.Clone(vmi.Status.MigrationState.SourceState.NodeSelectors)
+		return source, nil
 	}
-	log.Log.V(3).Infof("cpu model label selector (\"%s\") defined for migration target pod", nodeSelectorKeyForHostModel)
-
-	return result, nil
-}
-
-func prepareNodeSelectorForHostCpuModel(node *k8sv1.Node, pod *k8sv1.Pod, sourcePodNodeSelector map[string]string) (map[string]string, error) {
-	result := make(map[string]string)
-
-	migratedAtLeastOnce := false
-	// if the vmi already migrated before it should include node selector that consider CPUModelLabel
-	for key, value := range sourcePodNodeSelector {
-		if strings.Contains(key, virtv1.CPUFeatureLabel) || strings.Contains(key, virtv1.SupportedHostModelMigrationCPU) {
-			result[key] = value
-			migratedAtLeastOnce = true
-		}
-	}
-
-	if !migratedAtLeastOnce {
-		// only copy node label keys when the VM has not migrated before. Otherwise if we migrate again
-		// we could be adding labels we don't want which could prevent migrating back to the original node.
-		hostCpuModelMap, nodeSelectorKeyForHostModel, err := getHostCpuModelFromMap(node.Labels)
+	source.SourcePodNodeSelectors = maps.Clone(sourcePod.Spec.NodeSelector)
+	needsSourceLabels := vmi.Spec.Domain.CPU != nil && vmi.Spec.Domain.CPU.Model == virtv1.CPUModeHostModel
+	if needsSourceLabels || getCPUVendorLabelKey(targetPod.Spec.NodeSelector) == "" {
+		node, err := c.getNodeForVMI(vmi)
 		if err != nil {
-			return nil, err
+			return source, err
 		}
-		maps.Copy(result, hostCpuModelMap)
-		log.Log.Object(pod).V(5).Infof("cpu model label selector (\"%s\") defined for migration target pod", nodeSelectorKeyForHostModel)
+		source.SourceNodeLabels = maps.Clone(node.Labels)
 	}
-
-	return result, nil
-}
-
-func getHostCpuModelFromMap(selectorMap map[string]string) (map[string]string, string, error) {
-	result := make(map[string]string)
-	var hostCpuModel, nodeSelectorKeyForHostModel, hostModelLabelValue string
-
-	for key, value := range selectorMap {
-		if after, ok := strings.CutPrefix(key, virtv1.HostModelCPULabel); ok {
-			hostCpuModel = after
-			hostModelLabelValue = value
-		}
-
-		if after, ok := strings.CutPrefix(key, virtv1.HostModelRequiredFeaturesLabel); ok {
-			requiredFeature := after
-			result[virtv1.CPUFeatureLabel+requiredFeature] = value
-		}
-	}
-
-	if hostCpuModel == "" {
-		return nil, "", fmt.Errorf("unable to locate host cpu model, does not contain label \"%s\" with information", virtv1.HostModelCPULabel)
-	}
-
-	nodeSelectorKeyForHostModel = virtv1.SupportedHostModelMigrationCPU + hostCpuModel
-	result[nodeSelectorKeyForHostModel] = hostModelLabelValue
-
-	return result, nodeSelectorKeyForHostModel, nil
+	return source, nil
 }
 
 func isNodeSuitableForHostModelMigration(node *k8sv1.Node, requiredNodeLabels map[string]string) bool {

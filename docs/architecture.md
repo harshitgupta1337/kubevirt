@@ -96,6 +96,12 @@ High level resources for VMI can be:
 * VirtualMachine (VM) - StateFul VM that can be stopped and started while keeping the VM data and state.
 * VirtualMachineInstanceReplicaSet (VMIRS) - Similar to pods ReplicaSet, a group of ephemeral VMIs with similar configuration defined in a template.
 
+## Launcher Pod rendering
+
+The migration controller resolves source-node labels and source-Pod selectors.
+It passes these snapshots to the rendering code through `MigrationContext`.
+The rendering code keeps CPU label rules separate from controller state reads.
+
 ## Native Workloads
 
 KubeVirt is deployed on top of a Kubernetes cluster.
