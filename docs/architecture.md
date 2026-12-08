@@ -111,6 +111,8 @@ runtime capabilities. The renderer preserves the existing merge order.
 Volume helpers keep claim lookup and secret mounts in the common path.
 Separate runtime helpers add Libvirt volumes, backend-storage paths, and the
 Libvirt hugepage layout. These helpers keep the existing volume order.
+The stack memory helper applies the configured overhead ratio. The common
+memory helper then adds overhead from the extra calculators.
 
 ## Native Workloads
 

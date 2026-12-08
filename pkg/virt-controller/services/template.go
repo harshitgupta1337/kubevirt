@@ -1737,14 +1737,22 @@ func (t *TemplateService) VMIResourcePredicates(vmi *v1.VirtualMachineInstance, 
 // TODO: Make this function private (calculateMemoryOverhead) once VmiMemoryOverheadReport feature gate is GA
 // and we are sure that all VMIs include the MemoryOverhead status field
 func CalculateMemoryOverhead(clusterConfig clusterConfigProvider, vmi *v1.VirtualMachineInstance, launcherHypervisorResources hypervisor.LauncherHypervisorResources, calculators ...memoryOverheadCalculator) resource.Quantity {
+	stackOverhead := calculateStackMemoryOverhead(clusterConfig, vmi, launcherHypervisorResources)
+	return addCommonMemoryOverhead(vmi, stackOverhead, calculators...)
+}
+
+func calculateStackMemoryOverhead(clusterConfig clusterConfigProvider, vmi *v1.VirtualMachineInstance, launcherHypervisorResources hypervisor.LauncherHypervisorResources) resource.Quantity {
 	// Set default with vmi Architecture. compatible with multi-architecture hybrid environments
 	vmiCPUArch := vmi.Spec.Architecture
 	if vmiCPUArch == "" {
 		vmiCPUArch = clusterConfig.GetClusterCPUArch()
 	}
 
-	memoryOverhead := launcherHypervisorResources.GetMemoryOverhead(vmi, vmiCPUArch, clusterConfig.GetConfig().AdditionalGuestMemoryOverheadRatio)
+	return launcherHypervisorResources.GetMemoryOverhead(vmi, vmiCPUArch, clusterConfig.GetConfig().AdditionalGuestMemoryOverheadRatio)
+}
 
+func addCommonMemoryOverhead(vmi *v1.VirtualMachineInstance, stackOverhead resource.Quantity, calculators ...memoryOverheadCalculator) resource.Quantity {
+	memoryOverhead := stackOverhead.DeepCopy()
 	for _, calc := range calculators {
 		memoryOverhead.Add(calc.Calculate(vmi))
 	}

@@ -6399,6 +6399,17 @@ var _ = Describe("Template", func() {
 	})
 
 	Context("Network binding plugin", func() {
+		It("adds common overhead without changing stack overhead", func() {
+			stackOverhead := resource.MustParse("1.1")
+			first := &stubMemoryOverheadCalculator{overhead: resource.MustParse("2.2")}
+			second := &stubMemoryOverheadCalculator{overhead: resource.MustParse("3.3")}
+			total := addCommonMemoryOverhead(api.NewMinimalVMI("overhead"), stackOverhead, first, second)
+			Expect(total.Cmp(resource.MustParse("6.6"))).To(BeZero())
+			Expect(stackOverhead.Cmp(resource.MustParse("1.1"))).To(BeZero())
+			Expect(first.calculatedMemoryOverhead).To(BeTrue())
+			Expect(second.calculatedMemoryOverhead).To(BeTrue())
+		})
+
 		It("Should consider network binding plugin memory overhead", func() {
 			const (
 				iface1name  = "iface1"
@@ -6798,12 +6809,13 @@ func validateAndExtractQemuTimeoutArg(args []string) string {
 
 type stubMemoryOverheadCalculator struct {
 	calculatedMemoryOverhead bool
+	overhead                 resource.Quantity
 }
 
 func (smc *stubMemoryOverheadCalculator) Calculate(_ *v1.VirtualMachineInstance) resource.Quantity {
 	smc.calculatedMemoryOverhead = true
 
-	return resource.Quantity{}
+	return smc.overhead.DeepCopy()
 }
 
 type stubAnnotationsGenerator struct {
