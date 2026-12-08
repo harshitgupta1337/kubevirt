@@ -22,7 +22,6 @@ import (
 	containerdisk "kubevirt.io/kubevirt/pkg/storage/container-disk"
 	hostdisk "kubevirt.io/kubevirt/pkg/storage/host-disk"
 	"kubevirt.io/kubevirt/pkg/storage/types"
-	"kubevirt.io/kubevirt/pkg/storage/virtiofs"
 	"kubevirt.io/kubevirt/pkg/storage/volumepath"
 	"kubevirt.io/kubevirt/pkg/util"
 	"kubevirt.io/kubevirt/pkg/vmitrait"
@@ -509,14 +508,6 @@ func withPluginSocketVolume() VolumeRendererOption {
 			Name:      pluginSocketsVolumeName,
 			MountPath: pluginSocketsDir,
 		})
-		return nil
-	}
-}
-
-func withVirioFS() VolumeRendererOption {
-	return func(renderer *VolumeRenderer) error {
-		renderer.podVolumeMounts = append(renderer.podVolumeMounts, mountPath(virtiofs.VirtioFSContainers, virtiofs.VirtioFSContainersMountBaseDir))
-		renderer.podVolumes = append(renderer.podVolumes, emptyDirVolume(virtiofs.VirtioFSContainers))
 		return nil
 	}
 }

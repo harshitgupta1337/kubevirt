@@ -9,11 +9,31 @@ import (
 	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/log"
 
+	"kubevirt.io/kubevirt/pkg/storage/virtiofs"
 	"kubevirt.io/kubevirt/pkg/util"
 	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
 	"kubevirt.io/kubevirt/pkg/virt-config/featuregate"
 	"kubevirt.io/kubevirt/pkg/vmitrait"
 )
+
+type inTreeSidecarRenderResult struct {
+	containers    []k8sv1.Container
+	volumes       []k8sv1.Volume
+	computeMounts []k8sv1.VolumeMount
+}
+
+func (t *TemplateService) renderInTreeSidecars(vmi *v1.VirtualMachineInstance) inTreeSidecarRenderResult {
+	result := inTreeSidecarRenderResult{
+		containers: generateVirtioFSContainers(vmi, t.launcherImage, t.clusterConfig),
+	}
+	if vmitrait.IsVMIVirtiofsEnabled(vmi) {
+		result.volumes = []k8sv1.Volume{emptyDirVolume(virtiofs.VirtioFSContainers)}
+		result.computeMounts = []k8sv1.VolumeMount{
+			mountPath(virtiofs.VirtioFSContainers, virtiofs.VirtioFSContainersMountBaseDir),
+		}
+	}
+	return result
+}
 
 func (t *TemplateService) renderInTreeCompute(vmi *v1.VirtualMachineInstance, role launcherPodRole, gracePeriodSeconds int64, hookSidecarCount int) (k8sv1.Container, uint, error) {
 	compute := k8sv1.Container{Image: t.launcherImage}

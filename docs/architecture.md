@@ -119,6 +119,9 @@ still adds guest, network, and DRA resources.
 The in-tree compute helper returns the image, command, arguments, and runtime
 environment. Core adds the compute name, resources, mounts, and Pod policy.
 The helper keeps the separate provisioning command.
+The in-tree sidecar helper returns virtiofs containers with their socket volume
+and compute mount. Core adds these parts at their existing positions. Core
+still renders user hooks, container-disk containers, and common init containers.
 
 ## Native Workloads
 
