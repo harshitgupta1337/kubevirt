@@ -212,6 +212,34 @@ var _ = Describe("Template", func() {
 	})
 
 	Describe("Rendering", func() {
+		It("applies migration preparation in order and stops on a preparation error", func() {
+			config, kvStore, svc = configFactory(defaultArch)
+			vmi := api.NewMinimalVMI("migration-preparation")
+			vmi.Spec.NodeSelector = map[string]string{"placement": "vmi"}
+			migration := &v1.VirtualMachineInstanceMigration{
+				ObjectMeta: metav1.ObjectMeta{Name: "migration", UID: "migration-uid"},
+				Spec: v1.VirtualMachineInstanceMigrationSpec{
+					AddedNodeSelector: map[string]string{"placement": "migration", "extra": "true"},
+				},
+			}
+			preparationErr := errors.New("preparation failed")
+			pod, err := svc.RenderMigrationManifest(vmi, migration, &k8sv1.Pod{}, MigrationContext{},
+				func(pod *k8sv1.Pod) error {
+					Expect(pod.Labels).To(HaveKeyWithValue(v1.MigrationJobLabel, "migration-uid"))
+					Expect(pod.Annotations).To(HaveKeyWithValue(v1.MigrationJobNameAnnotation, "migration"))
+					Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("placement", "vmi"))
+					Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("extra", "true"))
+					return preparationErr
+				},
+				func(*k8sv1.Pod) error {
+					Fail("preparation must stop after an error")
+					return nil
+				},
+			)
+			Expect(err).To(MatchError(preparationErr))
+			Expect(pod).To(BeNil())
+			Expect(migration.Spec.AddedNodeSelector["placement"]).To(Equal("migration"))
+		})
 
 		newMinimalWithContainerDisk := func(name string) *v1.VirtualMachineInstance {
 			vmi := api.NewMinimalVMI(name)
@@ -424,7 +452,7 @@ var _ = Describe("Template", func() {
 						ResourceClaimName: new(dra.CPUResourceClaimName(vmiName)),
 					}))
 
-					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{})
 					Expect(err).To(MatchError(ErrCPUsFromDRANotMigratable))
 				})
 
@@ -437,7 +465,7 @@ var _ = Describe("Template", func() {
 					Expect(err).ToNot(HaveOccurred())
 
 					config, kvStore, svc = configFactory(defaultArch)
-					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{})
 					Expect(err).To(MatchError(ErrCPUsFromDRANotMigratable))
 				})
 
@@ -449,7 +477,7 @@ var _ = Describe("Template", func() {
 					Expect(err).ToNot(HaveOccurred())
 					Expect(sourcePod.Spec.ResourceClaims).To(BeEmpty())
 
-					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{})
 					Expect(err).ToNot(HaveOccurred())
 					Expect(targetPod.Spec.ResourceClaims).To(BeEmpty())
 					Expect(targetPod.Spec.Containers[0].Resources.Claims).To(BeEmpty())
@@ -467,7 +495,7 @@ var _ = Describe("Template", func() {
 					config, kvStore, svc = configFactory(defaultArch)
 					enableFeatureGate(featuregate.CPUsWithDRAGate)
 
-					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{})
 					Expect(err).ToNot(HaveOccurred())
 					Expect(targetPod.Spec.ResourceClaims).To(BeEmpty())
 					Expect(targetPod.Spec.Containers[0].Resources.Claims).To(BeEmpty())
@@ -4547,7 +4575,7 @@ var _ = Describe("Template", func() {
 				}
 
 				// Use RenderMigrationManifest to test the complete migration workflow
-				targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod)
+				targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{})
 				Expect(err).ToNot(HaveOccurred())
 				Expect(targetPod).ToNot(BeNil())
 
@@ -5608,7 +5636,7 @@ var _ = Describe("Template", func() {
 				vmi.Spec.Domain.Devices.TPM = &v1.TPMDevice{
 					Persistent: new(true),
 				}
-				pod, err := svc.RenderMigrationManifest(vmi, migration, &k8sv1.Pod{})
+				pod, err := svc.RenderMigrationManifest(vmi, migration, &k8sv1.Pod{}, MigrationContext{})
 				Expect(err).ToNot(HaveOccurred())
 
 				expectStateMounts(pod)

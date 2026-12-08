@@ -15,6 +15,10 @@ type MigrationContext struct {
 	SourcePodNodeSelectors map[string]string
 }
 
+// PodConfigurator applies core-only preparation after rendering.
+// The caller resolves external state before constructing a configurator.
+type PodConfigurator func(*k8sv1.Pod) error
+
 func PrepareMigrationCPUSelectors(vmi *v1.VirtualMachineInstance, migration *v1.VirtualMachineInstanceMigration, pod *k8sv1.Pod, source MigrationContext) error {
 	if cpu := vmi.Spec.Domain.CPU; cpu != nil && cpu.Model == v1.CPUModeHostModel {
 		selectors := make(map[string]string)

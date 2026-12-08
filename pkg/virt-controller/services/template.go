@@ -366,7 +366,7 @@ func (t *TemplateService) RenderLaunchManifestNoVm(vmi *v1.VirtualMachineInstanc
 	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodTemporary, memoryOverhead)
 }
 
-func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance, migration *v1.VirtualMachineInstanceMigration, sourcePod *k8sv1.Pod) (*k8sv1.Pod, error) {
+func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance, migration *v1.VirtualMachineInstanceMigration, sourcePod *k8sv1.Pod, source MigrationContext, configurators ...PodConfigurator) (*k8sv1.Pod, error) {
 	if drautil.PodCPUsFromDRA(sourcePod) {
 		return nil, ErrCPUsFromDRANotMigratable
 	}
@@ -389,7 +389,24 @@ func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance
 		return nil, err
 	}
 
-	return targetPod, err
+	nodeSelector := maps.Clone(migration.Spec.AddedNodeSelector)
+	if nodeSelector == nil {
+		nodeSelector = make(map[string]string)
+	}
+	maps.Copy(nodeSelector, targetPod.Spec.NodeSelector)
+	targetPod.Spec.NodeSelector = nodeSelector
+	targetPod.Labels[v1.MigrationJobLabel] = string(migration.UID)
+	targetPod.Annotations[v1.MigrationJobNameAnnotation] = migration.Name
+
+	if err := PrepareMigrationCPUSelectors(vmi, migration, targetPod, source); err != nil {
+		return nil, err
+	}
+	for _, configure := range configurators {
+		if err := configure(targetPod); err != nil {
+			return nil, err
+		}
+	}
+	return targetPod, nil
 }
 
 func (t *TemplateService) RenderLaunchManifest(vmi *v1.VirtualMachineInstance) (*k8sv1.Pod, error) {
