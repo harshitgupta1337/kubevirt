@@ -65,9 +65,9 @@ func (vr *VolumeRenderer) Mounts() []k8sv1.VolumeMount {
 		mountPath("private", util.VirtPrivateDir),
 		mountPath("public", util.VirtShareDir),
 		mountPath("ephemeral-disks", vr.ephemeralDiskDir),
-		mountPath("libvirt-runtime", "/var/run/libvirt"),
-		mountPath("sockets", filepath.Join(vr.virtShareDir, "sockets")),
 	}
+	volumeMounts = append(volumeMounts, inTreeRuntimeMounts()...)
+	volumeMounts = append(volumeMounts, mountPath("sockets", filepath.Join(vr.virtShareDir, "sockets")))
 	if !vr.useImageVolumes {
 		volumeMounts = append(volumeMounts, mountPathWithPropagation(containerDisks, vr.containerDiskDir, k8sv1.MountPropagationHostToContainer))
 	}
@@ -80,13 +80,21 @@ func (vr *VolumeRenderer) Volumes() []k8sv1.Volume {
 		emptyDirVolume("public"),
 		emptyDirVolume("sockets"),
 		emptyDirVolume(virtBinDir),
-		emptyDirVolume("libvirt-runtime"),
-		emptyDirVolume("ephemeral-disks"),
 	}
+	volumes = append(volumes, inTreeRuntimeVolumes()...)
+	volumes = append(volumes, emptyDirVolume("ephemeral-disks"))
 	if !vr.useImageVolumes {
 		volumes = append(volumes, emptyDirVolume(containerDisks))
 	}
 	return append(volumes, vr.podVolumes...)
+}
+
+func inTreeRuntimeMounts() []k8sv1.VolumeMount {
+	return []k8sv1.VolumeMount{mountPath("libvirt-runtime", "/var/run/libvirt")}
+}
+
+func inTreeRuntimeVolumes() []k8sv1.Volume {
+	return []k8sv1.Volume{emptyDirVolume("libvirt-runtime")}
 }
 
 func (vr *VolumeRenderer) VolumeDevices() []k8sv1.VolumeDevice {
@@ -396,6 +404,12 @@ func withBackendStorage(vmi *v1.VirtualMachineInstance, backendStoragePVCName st
 			SubPath:   "meta",
 		})
 
+		return withBackendStorageRuntimeLayout(vmi, volumeName)(renderer)
+	}
+}
+
+func withBackendStorageRuntimeLayout(vmi *v1.VirtualMachineInstance, volumeName string) VolumeRendererOption {
+	return func(renderer *VolumeRenderer) error {
 		if vmitrait.IsNonRoot(vmi) {
 			// For non-root VMIs, the TPM state lives under /var/run/kubevirt-private/libvirt/qemu/swtpm
 			// To persist it, we need the persistent PVC to be mounted under that location.
@@ -524,6 +538,12 @@ func withHugepages() VolumeRendererOption {
 			MountPath: hugepagesBasePath,
 		})
 
+		return withHugepagesRuntimeLayout(hugepagesBasePath)(renderer)
+	}
+}
+
+func withHugepagesRuntimeLayout(hugepagesBasePath string) VolumeRendererOption {
+	return func(renderer *VolumeRenderer) error {
 		renderer.podVolumes = append(renderer.podVolumes, k8sv1.Volume{
 			Name: "hugetblfs-dir",
 			VolumeSource: k8sv1.VolumeSource{

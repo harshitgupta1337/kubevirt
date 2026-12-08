@@ -108,6 +108,9 @@ error prevents Pod creation. The controller does not change the returned Pod.
 Common selector options cover user placement, architecture, and CPU manager
 use. Stack selector options cover CPU models, features, machine types, and
 runtime capabilities. The renderer preserves the existing merge order.
+Volume helpers keep claim lookup and secret mounts in the common path.
+Separate runtime helpers add Libvirt volumes, backend-storage paths, and the
+Libvirt hugepage layout. These helpers keep the existing volume order.
 
 ## Native Workloads
 
