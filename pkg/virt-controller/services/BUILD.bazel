@@ -10,6 +10,7 @@ go_library(
         "rendervolumes.go",
         "serialconsolelog.go",
         "sidecar.go",
+        "stack.go",
         "template.go",
         "virtiofs.go",
     ],

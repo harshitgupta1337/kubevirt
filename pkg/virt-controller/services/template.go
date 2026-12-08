@@ -495,8 +495,6 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 	}
 	resources := resourceRenderer.ResourceRequirements()
 
-	ovmfPath := t.clusterConfig.GetOVMFPath(vmi.Spec.Architecture)
-
 	var requestedHookSidecarList hooks.HookSidecarList
 	for _, sidecarCreator := range t.sidecarCreators {
 		sidecars, err := sidecarCreator(vmi, t.clusterConfig.GetConfig())
@@ -506,68 +504,9 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		requestedHookSidecarList = append(requestedHookSidecarList, sidecars...)
 	}
 
-	var command []string
-	var args []string
-	if role == launcherPodTemporary {
-		logger := log.DefaultLogger()
-		logger.Infof("RUNNING doppleganger pod for %s", vmi.Name)
-		command = []string{"/bin/bash"}
-		args = []string{"-c", "echo", "bound PVCs"}
-	} else {
-		command = []string{"/usr/bin/virt-launcher-monitor"}
-		args = []string{
-			"--qemu-timeout", generateQemuTimeoutWithJitter(t.launcherQemuTimeout),
-			"--name", domain,
-			"--uid", string(vmi.UID),
-			"--namespace", namespace,
-			"--kubevirt-share-dir", t.virtShareDir,
-			"--ephemeral-disk-dir", t.ephemeralDiskDir,
-			"--container-disk-dir", t.containerDiskDir,
-			"--grace-period-seconds", strconv.Itoa(int(gracePeriodSeconds)),
-			"--hook-sidecars", strconv.Itoa(len(requestedHookSidecarList)),
-			"--ovmf-path", ovmfPath,
-			"--disk-memory-limit", strconv.Itoa(int(t.clusterConfig.GetDiskVerification().MemoryLimit.Value())),
-			"--hypervisor", t.clusterConfig.GetHypervisor().Name,
-		}
-		if nonRoot {
-			args = append(args, "--run-as-nonroot")
-		}
-		if t.clusterConfig.IsFeatureGateEnabled(featuregate.ImageVolume) {
-			args = append(args, "--image-volume")
-		}
-		if t.clusterConfig.IsFeatureGateEnabled(featuregate.MDevVGPULiveMigration) {
-			args = append(args, "--vgpu-dedicated-hook")
-		}
-		if t.clusterConfig.IsFeatureGateEnabled(featuregate.VMStatsCollector) {
-			args = append(args, "--vm-stats-collector")
-		}
-		if t.clusterConfig.IsFeatureGateEnabled(featuregate.FirmwareAutoSelection) {
-			args = append(args, "--firmware-auto-selection")
-		}
-		if t.clusterConfig.IsFeatureGateEnabled(featuregate.ARM64SecureBoot) {
-			args = append(args, "--arm64-secure-boot")
-		}
-		if customDebugFilters, exists := vmi.Annotations[v1.CustomLibvirtLogFiltersAnnotation]; exists {
-			log.Log.Object(vmi).Infof("Applying custom debug filters for vmi %s: %s", vmi.Name, customDebugFilters)
-			args = append(args, "--libvirt-log-filters", customDebugFilters)
-		}
-	}
-
-	if t.clusterConfig.AllowEmulation() {
-		args = append(args, "--allow-emulation")
-	}
-
-	if t.useSoftwareEmulation(vmi) {
-		command = append(command, "--allow-cross-arch-emulation")
-	}
-
-	if checkForKeepLauncherAfterFailure(vmi) {
-		args = append(args, "--keep-after-failure")
-	}
-
-	_, ok := vmi.Annotations[v1.FuncTestLauncherFailFastAnnotation]
-	if ok {
-		args = append(args, "--simulate-crash")
+	stackCompute, virtLauncherLogVerbosity, err := t.renderInTreeCompute(vmi, role, gracePeriodSeconds, len(requestedHookSidecarList))
+	if err != nil {
+		return nil, err
 	}
 
 	volumeRenderer, err := t.newVolumeRenderer(vmi, imageIDs, namespace, requestedHookSidecarList, backendStoragePVCName)
@@ -575,32 +514,7 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		return nil, err
 	}
 
-	compute := t.newContainerSpecRenderer(vmi, volumeRenderer, resources, userId, WithCommand(command), WithArgs(args)).Render()
-
-	virtLauncherLogVerbosity := t.clusterConfig.GetVirtLauncherVerbosity()
-
-	if verbosity, isSet := vmi.Labels[logVerbosity]; isSet || virtLauncherLogVerbosity != virtconfig.DefaultVirtLauncherLogVerbosity {
-		// Override the cluster wide verbosity level if a specific value has been provided for this VMI
-		verbosityStr := fmt.Sprint(virtLauncherLogVerbosity)
-		if isSet {
-			verbosityStr = verbosity
-
-			verbosityInt, err := strconv.Atoi(verbosity)
-			if err != nil {
-				return nil, fmt.Errorf("verbosity %s cannot cast to int: %v", verbosity, err)
-			}
-
-			virtLauncherLogVerbosity = uint(verbosityInt)
-		}
-		compute.Env = append(compute.Env, k8sv1.EnvVar{Name: util.ENV_VAR_VIRT_LAUNCHER_LOG_VERBOSITY, Value: verbosityStr})
-	}
-
-	if labelValue, ok := vmi.Labels[debugLogs]; (ok && strings.EqualFold(labelValue, "true")) || virtLauncherLogVerbosity > util.EXT_LOG_VERBOSITY_THRESHOLD {
-		compute.Env = append(compute.Env, k8sv1.EnvVar{Name: util.ENV_VAR_LIBVIRT_DEBUG_LOGS, Value: "1"})
-	}
-	if labelValue, ok := vmi.Labels[virtiofsDebugLogs]; (ok && strings.EqualFold(labelValue, "true")) || virtLauncherLogVerbosity > util.EXT_LOG_VERBOSITY_THRESHOLD {
-		compute.Env = append(compute.Env, k8sv1.EnvVar{Name: envVarVirtiofsDebugLogs, Value: "1"})
-	}
+	compute := t.newContainerSpecRenderer(vmi, stackCompute, volumeRenderer, resources, userId).Render()
 
 	compute.Env = append(compute.Env, k8sv1.EnvVar{
 		Name: envVarPodName,
@@ -1001,7 +915,7 @@ func newSidecarContainerRenderer(sidecarName string, vmiSpec *v1.VirtualMachineI
 		sidecarOpts...)
 }
 
-func (t *TemplateService) newContainerSpecRenderer(vmi *v1.VirtualMachineInstance, volumeRenderer *VolumeRenderer, resources k8sv1.ResourceRequirements, userId int64, extraOpts ...Option) *ContainerSpecRenderer {
+func (t *TemplateService) newContainerSpecRenderer(vmi *v1.VirtualMachineInstance, stackCompute k8sv1.Container, volumeRenderer *VolumeRenderer, resources k8sv1.ResourceRequirements, userId int64) *ContainerSpecRenderer {
 	computeContainerOpts := []Option{
 		WithVolumeDevices(volumeRenderer.VolumeDevices()...),
 		WithVolumeMounts(volumeRenderer.Mounts()...),
@@ -1009,6 +923,9 @@ func (t *TemplateService) newContainerSpecRenderer(vmi *v1.VirtualMachineInstanc
 		WithResourceRequirements(resources),
 		WithPorts(vmi),
 		WithCapabilities(vmi),
+		WithCommand(stackCompute.Command),
+		WithArgs(stackCompute.Args),
+		WithExtraEnvVars(stackCompute.Env),
 	}
 	if vmitrait.IsNonRoot(vmi) {
 		computeContainerOpts = append(computeContainerOpts, WithNonRoot(userId))
@@ -1022,11 +939,9 @@ func (t *TemplateService) newContainerSpecRenderer(vmi *v1.VirtualMachineInstanc
 		computeContainerOpts = append(computeContainerOpts, WithLivelinessProbe(vmi))
 	}
 
-	computeContainerOpts = append(computeContainerOpts, extraOpts...)
-
 	const computeContainerName = "compute"
 	containerRenderer := NewContainerSpecRenderer(
-		computeContainerName, t.launcherImage, t.clusterConfig.GetImagePullPolicy(), computeContainerOpts...)
+		computeContainerName, stackCompute.Image, t.clusterConfig.GetImagePullPolicy(), computeContainerOpts...)
 	return containerRenderer
 }
 

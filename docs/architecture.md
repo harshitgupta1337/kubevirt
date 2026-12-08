@@ -116,6 +116,9 @@ memory helper then adds overhead from the extra calculators.
 Resource rendering accepts a list of stack devices. The in-tree helper
 supplies the current hypervisor device, or no device for emulation. Core
 still adds guest, network, and DRA resources.
+The in-tree compute helper returns the image, command, arguments, and runtime
+environment. Core adds the compute name, resources, mounts, and Pod policy.
+The helper keeps the separate provisioning command.
 
 ## Native Workloads
 
