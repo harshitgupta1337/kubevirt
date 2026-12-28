@@ -96,6 +96,33 @@ High level resources for VMI can be:
 * VirtualMachine (VM) - StateFul VM that can be stopped and started while keeping the VM data and state.
 * VirtualMachineInstanceReplicaSet (VMIRS) - Similar to pods ReplicaSet, a group of ephemeral VMIs with similar configuration defined in a template.
 
+## Launcher Pod rendering
+
+The migration controller resolves source-node labels and source-Pod selectors.
+It passes these snapshots to the rendering code through `MigrationContext`.
+The rendering code keeps CPU label rules separate from controller state reads.
+`RenderMigrationManifest` applies migration metadata and CPU constraints.
+It then runs core `PodConfigurator` functions for affinity, SELinux, and test
+image overrides. Configurators must not read external state. A configurator
+error prevents Pod creation. The controller does not change the returned Pod.
+Common selector options cover user placement, architecture, and CPU manager
+use. Stack selector options cover CPU models, features, machine types, and
+runtime capabilities. The renderer preserves the existing merge order.
+Volume helpers keep claim lookup and secret mounts in the common path.
+Separate runtime helpers add Libvirt volumes, backend-storage paths, and the
+Libvirt hugepage layout. These helpers keep the existing volume order.
+The stack memory helper applies the configured overhead ratio. The common
+memory helper then adds overhead from the extra calculators.
+Resource rendering accepts a list of stack devices. The in-tree helper
+supplies the current hypervisor device, or no device for emulation. Core
+still adds guest, network, and DRA resources.
+The in-tree compute helper returns the image, command, arguments, and runtime
+environment. Core adds the compute name, resources, mounts, and Pod policy.
+The helper keeps the separate provisioning command.
+The in-tree sidecar helper returns virtiofs containers with their socket volume
+and compute mount. Core adds these parts at their existing positions. Core
+still renders user hooks, container-disk containers, and common init containers.
+
 ## Native Workloads
 
 KubeVirt is deployed on top of a Kubernetes cluster.

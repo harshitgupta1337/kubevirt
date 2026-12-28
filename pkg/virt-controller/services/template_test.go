@@ -71,6 +71,56 @@ var testHookSidecar = hooks.HookSidecar{
 	ResourceClaims:  []k8sv1.ResourceClaim{{Name: "test-claim", Request: "test-req"}},
 }
 
+var _ = Describe("Migration CPU rendering", func() {
+	It("keeps the established guest CPU requirements on later local migrations", func() {
+		vmi := libvmi.New(libvmi.WithCPUModel(v1.CPUModeHostModel))
+		source := MigrationContext{
+			SourceNodeLabels: map[string]string{
+				v1.HostModelCPULabel + "new-host": "true",
+				v1.CPUModelVendorLabel + "Intel":  "true",
+			},
+			SourcePodNodeSelectors: map[string]string{
+				v1.SupportedHostModelMigrationCPU + "original": "true",
+				v1.CPUFeatureLabel + "original-feature":        "true",
+			},
+		}
+		pod := &k8sv1.Pod{Spec: k8sv1.PodSpec{NodeSelector: map[string]string{}}}
+		Expect(PrepareMigrationCPUSelectors(vmi, &v1.VirtualMachineInstanceMigration{}, pod, source)).To(Succeed())
+		Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{
+			v1.SupportedHostModelMigrationCPU + "original": "true",
+			v1.CPUFeatureLabel + "original-feature":        "true",
+			v1.CPUModelVendorLabel + "Intel":               "true",
+		}))
+	})
+
+	It("derives decentralized requirements from transferred source labels", func() {
+		vmi := libvmi.New(libvmi.WithCPUModel(v1.CPUModeHostModel))
+		migration := &v1.VirtualMachineInstanceMigration{Spec: v1.VirtualMachineInstanceMigrationSpec{
+			Receive: &v1.VirtualMachineInstanceMigrationTarget{},
+		}}
+		source := MigrationContext{
+			SourceNodeLabels: map[string]string{
+				v1.HostModelCPULabel + "Broadwell":       "true",
+				v1.HostModelRequiredFeaturesLabel + "ss": "true",
+			},
+			SourcePodNodeSelectors: map[string]string{v1.SupportedHostModelMigrationCPU + "synthetic": "true"},
+		}
+		pod := &k8sv1.Pod{Spec: k8sv1.PodSpec{NodeSelector: map[string]string{}}}
+		Expect(PrepareMigrationCPUSelectors(vmi, migration, pod, source)).To(Succeed())
+		Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{
+			v1.SupportedHostModelMigrationCPU + "Broadwell": "true",
+			v1.CPUFeatureLabel + "ss":                       "true",
+		}))
+	})
+
+	It("rejects a missing initial host model", func() {
+		vmi := libvmi.New(libvmi.WithCPUModel(v1.CPUModeHostModel))
+		pod := &k8sv1.Pod{Spec: k8sv1.PodSpec{NodeSelector: map[string]string{}}}
+		Expect(PrepareMigrationCPUSelectors(vmi, &v1.VirtualMachineInstanceMigration{}, pod, MigrationContext{})).
+			To(MatchError(ContainSubstring("unable to locate host cpu model")))
+	})
+})
+
 var _ = Describe("Template", func() {
 	var configFactory func(string) (*virtconfig.ClusterConfig, cache.Store, *TemplateService)
 	var qemuGid int64 = 107
@@ -158,6 +208,69 @@ var _ = Describe("Template", func() {
 	})
 
 	Describe("Rendering", func() {
+		It("renders all supplied stack devices without adding the default device", func() {
+			config, kvStore, svc = configFactory(defaultArch)
+			vmi := api.NewMinimalVMI("stack-devices")
+			devices := []k8sv1.ResourceName{"stack.example/first", "stack.example/second"}
+			renderer, err := svc.newResourceRenderer(vmi, resource.Quantity{}, false, devices)
+			Expect(err).NotTo(HaveOccurred())
+			for _, device := range devices {
+				Expect(renderer.Limits()).To(HaveKeyWithValue(device, resource.MustParse("1")))
+			}
+			Expect(renderer.Limits()).NotTo(HaveKey(ConstructHypervisorResourceName(svc.launcherHypervisorResources)))
+
+			renderer, err = svc.newResourceRenderer(vmi, resource.Quantity{}, false, nil)
+			Expect(err).NotTo(HaveOccurred())
+			for _, device := range devices {
+				Expect(renderer.Limits()).NotTo(HaveKey(device))
+			}
+			Expect(renderer.Limits()).NotTo(HaveKey(ConstructHypervisorResourceName(svc.launcherHypervisorResources)))
+		})
+
+		It("keeps stack selectors out of common placement options", func() {
+			config, kvStore, svc = configFactory(defaultArch)
+			vmi := libvmi.New(libvmi.WithCPUModel("Broadwell"), libvmi.WithDedicatedCPUPlacement())
+			vmi.Spec.Architecture = "amd64"
+			common := NewNodeSelectorRenderer(
+				map[string]string{"placement": "user"}, nil, vmi.Spec.Architecture,
+				svc.commonNodeSelectorOptions(vmi, false)...,
+			).Render()
+			Expect(common).To(HaveKeyWithValue("placement", "user"))
+			Expect(common).To(HaveKeyWithValue(k8sv1.LabelArchStable, "amd64"))
+			Expect(common).To(HaveKeyWithValue(v1.CPUManager, "true"))
+			Expect(common).NotTo(HaveKey(v1.CPUModelLabel + "Broadwell"))
+			Expect(svc.newNodeSelectorRenderer(vmi, false).Render()).
+				To(HaveKeyWithValue(v1.CPUModelLabel+"Broadwell", "true"))
+		})
+
+		It("applies migration preparation in order and stops on a preparation error", func() {
+			config, kvStore, svc = configFactory(defaultArch)
+			vmi := api.NewMinimalVMI("migration-preparation")
+			vmi.Spec.NodeSelector = map[string]string{"placement": "vmi"}
+			migration := &v1.VirtualMachineInstanceMigration{
+				ObjectMeta: metav1.ObjectMeta{Name: "migration", UID: "migration-uid"},
+				Spec: v1.VirtualMachineInstanceMigrationSpec{
+					AddedNodeSelector: map[string]string{"placement": "migration", "extra": "true"},
+				},
+			}
+			preparationErr := errors.New("preparation failed")
+			pod, err := svc.RenderMigrationManifest(vmi, migration, &k8sv1.Pod{}, MigrationContext{},
+				func(pod *k8sv1.Pod) error {
+					Expect(pod.Labels).To(HaveKeyWithValue(v1.MigrationJobLabel, "migration-uid"))
+					Expect(pod.Annotations).To(HaveKeyWithValue(v1.MigrationJobNameAnnotation, "migration"))
+					Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("placement", "vmi"))
+					Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("extra", "true"))
+					return preparationErr
+				},
+				func(*k8sv1.Pod) error {
+					Fail("preparation must stop after an error")
+					return nil
+				},
+			)
+			Expect(err).To(MatchError(preparationErr))
+			Expect(pod).To(BeNil())
+			Expect(migration.Spec.AddedNodeSelector["placement"]).To(Equal("migration"))
+		})
 
 		newMinimalWithContainerDisk := func(name string) *v1.VirtualMachineInstance {
 			vmi := api.NewMinimalVMI(name)
@@ -366,7 +479,7 @@ var _ = Describe("Template", func() {
 						ResourceClaimName: new(dra.CPUResourceClaimName(vmiName)),
 					}))
 
-					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{})
 					Expect(err).To(MatchError(ErrCPUsFromDRANotMigratable))
 				})
 
@@ -379,7 +492,7 @@ var _ = Describe("Template", func() {
 					Expect(err).ToNot(HaveOccurred())
 
 					config, kvStore, svc = configFactory(defaultArch)
-					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{})
 					Expect(err).To(MatchError(ErrCPUsFromDRANotMigratable))
 				})
 
@@ -391,7 +504,7 @@ var _ = Describe("Template", func() {
 					Expect(err).ToNot(HaveOccurred())
 					Expect(sourcePod.Spec.ResourceClaims).To(BeEmpty())
 
-					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{})
 					Expect(err).ToNot(HaveOccurred())
 					Expect(targetPod.Spec.ResourceClaims).To(BeEmpty())
 					Expect(targetPod.Spec.Containers[0].Resources.Claims).To(BeEmpty())
@@ -409,7 +522,7 @@ var _ = Describe("Template", func() {
 					config, kvStore, svc = configFactory(defaultArch)
 					enableFeatureGate(featuregate.CPUsWithDRAGate)
 
-					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{})
 					Expect(err).ToNot(HaveOccurred())
 					Expect(targetPod.Spec.ResourceClaims).To(BeEmpty())
 					Expect(targetPod.Spec.Containers[0].Resources.Claims).To(BeEmpty())
@@ -4298,7 +4411,7 @@ var _ = Describe("Template", func() {
 				}
 
 				// Use RenderMigrationManifest to test the complete migration workflow
-				targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod)
+				targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{})
 				Expect(err).ToNot(HaveOccurred())
 				Expect(targetPod).ToNot(BeNil())
 
@@ -5295,7 +5408,7 @@ var _ = Describe("Template", func() {
 				vmi.Spec.Domain.Devices.TPM = &v1.TPMDevice{
 					Persistent: new(true),
 				}
-				pod, err := svc.RenderMigrationManifest(vmi, migration, &k8sv1.Pod{})
+				pod, err := svc.RenderMigrationManifest(vmi, migration, &k8sv1.Pod{}, MigrationContext{})
 				Expect(err).ToNot(HaveOccurred())
 
 				expectStateMounts(pod)
@@ -5992,6 +6105,17 @@ var _ = Describe("Template", func() {
 	})
 
 	Context("Network binding plugin", func() {
+		It("adds common overhead without changing stack overhead", func() {
+			stackOverhead := resource.MustParse("1.1")
+			first := &stubMemoryOverheadCalculator{overhead: resource.MustParse("2.2")}
+			second := &stubMemoryOverheadCalculator{overhead: resource.MustParse("3.3")}
+			total := addCommonMemoryOverhead(api.NewMinimalVMI("overhead"), stackOverhead, first, second)
+			Expect(total.Cmp(resource.MustParse("6.6"))).To(BeZero())
+			Expect(stackOverhead.Cmp(resource.MustParse("1.1"))).To(BeZero())
+			Expect(first.calculatedMemoryOverhead).To(BeTrue())
+			Expect(second.calculatedMemoryOverhead).To(BeTrue())
+		})
+
 		It("Should consider network binding plugin memory overhead", func() {
 			const (
 				iface1name  = "iface1"
@@ -6383,12 +6507,13 @@ func validateAndExtractQemuTimeoutArg(args []string) string {
 
 type stubMemoryOverheadCalculator struct {
 	calculatedMemoryOverhead bool
+	overhead                 resource.Quantity
 }
 
 func (smc *stubMemoryOverheadCalculator) Calculate(_ *v1.VirtualMachineInstance) resource.Quantity {
 	smc.calculatedMemoryOverhead = true
 
-	return resource.Quantity{}
+	return smc.overhead.DeepCopy()
 }
 
 type stubAnnotationsGenerator struct {

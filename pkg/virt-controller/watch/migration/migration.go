@@ -108,7 +108,7 @@ const defaultCatchAllPendingTimeoutSeconds = int64(60 * 15)
 var migrationBackoffError = errors.New(controller.MigrationBackoffReason)
 
 type templateService interface {
-	RenderMigrationManifest(vmi *virtv1.VirtualMachineInstance, migration *virtv1.VirtualMachineInstanceMigration, sourcePod *k8sv1.Pod) (*k8sv1.Pod, error)
+	RenderMigrationManifest(vmi *virtv1.VirtualMachineInstance, migration *virtv1.VirtualMachineInstanceMigration, sourcePod *k8sv1.Pod, source services.MigrationContext, configurators ...services.PodConfigurator) (*k8sv1.Pod, error)
 	RenderLaunchManifest(vmi *virtv1.VirtualMachineInstance) (*k8sv1.Pod, error)
 	RenderHotplugAttachmentPodTemplate(volumes []*virtv1.Volume, ownerPod *k8sv1.Pod, vmi *virtv1.VirtualMachineInstance, claimMap map[string]*k8sv1.PersistentVolumeClaim) (*k8sv1.Pod, error)
 	GetLauncherImage() string
@@ -986,109 +986,13 @@ func (c *Controller) createTargetPod(migration *virtv1.VirtualMachineInstanceMig
 		// Give time to the PVC informer to update itself
 		return nil
 	}
-	selinuxContext := vmi.Status.SelinuxContext
-
-	templatePod, err := c.templateService.RenderMigrationManifest(vmi, migration, sourcePod)
+	source, configurators, err := c.migrationManifestPreparation(migration, vmi, sourcePod)
+	if err != nil {
+		return err
+	}
+	templatePod, err := c.templateService.RenderMigrationManifest(vmi, migration, sourcePod, source, configurators...)
 	if err != nil {
 		return fmt.Errorf("failed to render launch manifest: %w", err)
-	}
-
-	if migration.IsDecentralizedTarget() {
-		createDecentralizedMigrationPodAntiAffinity(templatePod, vmi)
-		selinuxContext = vmi.Status.MigrationState.SourceState.SelinuxContext
-	} else {
-		createMigrationPodAntiAffinityRule(templatePod, vmi)
-	}
-
-	nodeSelector := make(map[string]string)
-	maps.Copy(nodeSelector, migration.Spec.AddedNodeSelector)
-	maps.Copy(nodeSelector, templatePod.Spec.NodeSelector)
-	templatePod.Spec.NodeSelector = nodeSelector
-
-	templatePod.ObjectMeta.Labels[virtv1.MigrationJobLabel] = string(migration.UID)
-	templatePod.ObjectMeta.Annotations[virtv1.MigrationJobNameAnnotation] = migration.Name
-
-	// If cpu model is "host model" allow migration only to nodes that supports this cpu model
-	if cpu := vmi.Spec.Domain.CPU; cpu != nil && cpu.Model == virtv1.CPUModeHostModel {
-		var nodeSelectors map[string]string
-
-		if migration.IsDecentralizedTarget() {
-			nodeSelectors, err = getNodeSelectorsFromVMIMigrationSourceState(vmi.Status.MigrationState.SourceState)
-		} else {
-			node, err := c.getNodeForVMI(vmi)
-			if err != nil {
-				return err
-			}
-			nodeSelectors, err = prepareNodeSelectorForHostCpuModel(node, templatePod, sourcePod.Spec.NodeSelector)
-		}
-		if err != nil {
-			return err
-		}
-		maps.Copy(templatePod.Spec.NodeSelector, nodeSelectors)
-	}
-
-	// Ensure migration happens only between nodes with the same CPU vendor
-	// This prevents migrations between AMD and Intel nodes which are not supported
-	vendorLabelKey := getCPUVendorLabelKey(templatePod.Spec.NodeSelector)
-	if vendorLabelKey == "" {
-		var sourceLabels map[string]string
-		if migration.IsDecentralizedTarget() {
-			sourceLabels = vmi.Status.MigrationState.SourceState.NodeSelectors
-		} else {
-			node, err := c.getNodeForVMI(vmi)
-			if err != nil {
-				return err
-			}
-			sourceLabels = node.Labels
-		}
-
-		vendorLabelKey = getCPUVendorLabelKey(sourceLabels)
-		if vendorLabelKey != "" {
-			templatePod.Spec.NodeSelector[vendorLabelKey] = "true"
-		}
-	}
-
-	// Don't migrate off a node running the desired virt-handler image onto
-	// one that isn't: virt-handlers on either side of a rollout may follow
-	// different migration rules. The reverse direction stays unrestricted.
-	if !migration.IsDecentralizedTarget() {
-		desiredHandlerHash, err := c.desiredVirtHandlerImageHash()
-		if err != nil {
-			return err
-		}
-		if desiredHandlerHash != "" {
-			sourceNode, err := c.getNodeForVMI(vmi)
-			if err != nil {
-				return err
-			}
-			if sourceNode.Labels[virtv1.VirtHandlerImageHashLabel] == desiredHandlerHash {
-				addRequiredNodeAffinityTerm(templatePod, k8sv1.NodeSelectorRequirement{
-					Key:      virtv1.VirtHandlerImageHashLabel,
-					Operator: k8sv1.NodeSelectorOpIn,
-					Values:   []string{desiredHandlerHash},
-				})
-			}
-		}
-	}
-
-	matchLevelOnTarget := c.clusterConfig.GetMigrationConfiguration().MatchSELinuxLevelOnMigration
-	if matchLevelOnTarget == nil || *matchLevelOnTarget {
-		err = setTargetPodSELinuxLevel(templatePod, selinuxContext)
-		if err != nil {
-			return err
-		}
-	}
-
-	// This is used by the functional test to simulate failures
-	computeImageOverride, ok := migration.Annotations[virtv1.FuncTestMigrationTargetImageOverrideAnnotation]
-	if ok && computeImageOverride != "" {
-		for i, container := range templatePod.Spec.Containers {
-			if container.Name == "compute" {
-				container.Image = computeImageOverride
-				templatePod.Spec.Containers[i] = container
-				break
-			}
-		}
 	}
 
 	key := controller.MigrationKey(migration)
@@ -2577,66 +2481,59 @@ func (c *Controller) alertIfHostModelIsUnschedulable(vmi *virtv1.VirtualMachineI
 	}
 }
 
-func getNodeSelectorsFromVMIMigrationSourceState(sourceState *virtv1.VirtualMachineInstanceMigrationSourceState) (map[string]string, error) {
-	result, nodeSelectorKeyForHostModel, err := getHostCpuModelFromMap(sourceState.NodeSelectors)
-	if err != nil {
-		return nil, err
-	}
-	log.Log.V(3).Infof("cpu model label selector (\"%s\") defined for migration target pod", nodeSelectorKeyForHostModel)
-
-	return result, nil
-}
-
-func prepareNodeSelectorForHostCpuModel(node *k8sv1.Node, pod *k8sv1.Pod, sourcePodNodeSelector map[string]string) (map[string]string, error) {
-	result := make(map[string]string)
-
-	migratedAtLeastOnce := false
-	// if the vmi already migrated before it should include node selector that consider CPUModelLabel
-	for key, value := range sourcePodNodeSelector {
-		if strings.Contains(key, virtv1.CPUFeatureLabel) || strings.Contains(key, virtv1.SupportedHostModelMigrationCPU) {
-			result[key] = value
-			migratedAtLeastOnce = true
-		}
-	}
-
-	if !migratedAtLeastOnce {
-		// only copy node label keys when the VM has not migrated before. Otherwise if we migrate again
-		// we could be adding labels we don't want which could prevent migrating back to the original node.
-		hostCpuModelMap, nodeSelectorKeyForHostModel, err := getHostCpuModelFromMap(node.Labels)
+func (c *Controller) migrationManifestPreparation(migration *virtv1.VirtualMachineInstanceMigration, vmi *virtv1.VirtualMachineInstance, sourcePod *k8sv1.Pod) (services.MigrationContext, []services.PodConfigurator, error) {
+	source := services.MigrationContext{}
+	var configurators []services.PodConfigurator
+	selinuxContext := vmi.Status.SelinuxContext
+	if migration.IsDecentralizedTarget() {
+		source.SourceNodeLabels = maps.Clone(vmi.Status.MigrationState.SourceState.NodeSelectors)
+		selinuxContext = vmi.Status.MigrationState.SourceState.SelinuxContext
+		configurators = append(configurators, func(pod *k8sv1.Pod) error {
+			createDecentralizedMigrationPodAntiAffinity(pod, vmi)
+			return nil
+		})
+	} else {
+		node, err := c.getNodeForVMI(vmi)
 		if err != nil {
-			return nil, err
+			return source, nil, err
 		}
-		maps.Copy(result, hostCpuModelMap)
-		log.Log.Object(pod).V(5).Infof("cpu model label selector (\"%s\") defined for migration target pod", nodeSelectorKeyForHostModel)
-	}
-
-	return result, nil
-}
-
-func getHostCpuModelFromMap(selectorMap map[string]string) (map[string]string, string, error) {
-	result := make(map[string]string)
-	var hostCpuModel, nodeSelectorKeyForHostModel, hostModelLabelValue string
-
-	for key, value := range selectorMap {
-		if after, ok := strings.CutPrefix(key, virtv1.HostModelCPULabel); ok {
-			hostCpuModel = after
-			hostModelLabelValue = value
+		source.SourceNodeLabels = maps.Clone(node.Labels)
+		source.SourcePodNodeSelectors = maps.Clone(sourcePod.Spec.NodeSelector)
+		configurators = append(configurators, func(pod *k8sv1.Pod) error {
+			createMigrationPodAntiAffinityRule(pod, vmi)
+			return nil
+		})
+		desiredHandlerHash, err := c.desiredVirtHandlerImageHash()
+		if err != nil {
+			return source, nil, err
 		}
-
-		if after, ok := strings.CutPrefix(key, virtv1.HostModelRequiredFeaturesLabel); ok {
-			requiredFeature := after
-			result[virtv1.CPUFeatureLabel+requiredFeature] = value
+		if desiredHandlerHash != "" && node.Labels[virtv1.VirtHandlerImageHashLabel] == desiredHandlerHash {
+			configurators = append(configurators, func(pod *k8sv1.Pod) error {
+				addRequiredNodeAffinityTerm(pod, k8sv1.NodeSelectorRequirement{
+					Key: virtv1.VirtHandlerImageHashLabel, Operator: k8sv1.NodeSelectorOpIn, Values: []string{desiredHandlerHash},
+				})
+				return nil
+			})
 		}
 	}
-
-	if hostCpuModel == "" {
-		return nil, "", fmt.Errorf("unable to locate host cpu model, does not contain label \"%s\" with information", virtv1.HostModelCPULabel)
+	matchLevel := c.clusterConfig.GetMigrationConfiguration().MatchSELinuxLevelOnMigration
+	if matchLevel == nil || *matchLevel {
+		configurators = append(configurators, func(pod *k8sv1.Pod) error {
+			return setTargetPodSELinuxLevel(pod, selinuxContext)
+		})
 	}
-
-	nodeSelectorKeyForHostModel = virtv1.SupportedHostModelMigrationCPU + hostCpuModel
-	result[nodeSelectorKeyForHostModel] = hostModelLabelValue
-
-	return result, nodeSelectorKeyForHostModel, nil
+	if image := migration.Annotations[virtv1.FuncTestMigrationTargetImageOverrideAnnotation]; image != "" {
+		configurators = append(configurators, func(pod *k8sv1.Pod) error {
+			for i := range pod.Spec.Containers {
+				if pod.Spec.Containers[i].Name == "compute" {
+					pod.Spec.Containers[i].Image = image
+					break
+				}
+			}
+			return nil
+		})
+	}
+	return source, configurators, nil
 }
 
 func isNodeSuitableForHostModelMigration(node *k8sv1.Node, requiredNodeLabels map[string]string) bool {
@@ -2649,15 +2546,6 @@ func isNodeSuitableForHostModelMigration(node *k8sv1.Node, requiredNodeLabels ma
 	}
 
 	return true
-}
-
-func getCPUVendorLabelKey(labels map[string]string) string {
-	for key := range labels {
-		if strings.HasPrefix(key, virtv1.CPUModelVendorLabel) {
-			return key
-		}
-	}
-	return ""
 }
 
 func (c *Controller) resolveMigrationConfig(vmi *virtv1.VirtualMachineInstance) (*virtv1.VMIMConfigurationOptions, *v1alpha1.MigrationPolicy, error) {
