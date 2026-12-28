@@ -2916,6 +2916,7 @@ var _ = Describe("Template", func() {
 				Expect(pod.Spec.Volumes).To(HaveLen(9))
 				Expect(pod.Spec.Volumes).To(
 					ContainElements(
+						emptyDirVolume("libvirt-runtime"),
 						k8sv1.Volume{
 							Name: "hugepages",
 							VolumeSource: k8sv1.VolumeSource{
@@ -2926,19 +2927,18 @@ var _ = Describe("Template", func() {
 							Name: "hugetblfs-dir",
 							VolumeSource: k8sv1.VolumeSource{
 								EmptyDir: &k8sv1.EmptyDirVolumeSource{Medium: k8sv1.StorageMediumHugePages},
-							}}))
-
-				Expect(pod.Spec.Containers[0].VolumeMounts).To(HaveLen(8))
-				Expect(pod.Spec.Containers[0].VolumeMounts).To(
-					ContainElements(
-						k8sv1.VolumeMount{
-							Name:      "hugepages",
-							MountPath: "/dev/hugepages"},
-						k8sv1.VolumeMount{
-							Name:      "hugetblfs-dir",
-							MountPath: "/dev/hugepages/libvirt/qemu",
+							},
 						},
 					))
+
+				mounts := pod.Spec.Containers[0].VolumeMounts
+				Expect(mounts).To(HaveLen(8))
+				parent := mountPath("hugepages", "/dev/hugepages")
+				child := mountPath("hugetblfs-dir", "/dev/hugepages/libvirt/qemu")
+				Expect(mounts).To(ContainElements(mountPath("libvirt-runtime", "/var/run/libvirt"), parent, child))
+				parentIndex := slices.IndexFunc(mounts, func(m k8sv1.VolumeMount) bool { return m.Name == parent.Name })
+				childIndex := slices.IndexFunc(mounts, func(m k8sv1.VolumeMount) bool { return m.Name == child.Name })
+				Expect(parentIndex).To(BeNumerically("<", childIndex))
 			},
 				Entry("hugepages-2Mi on amd64", "amd64", "2Mi", 278),
 				Entry("hugepages-1Gi on amd64", "amd64", "1Gi", 278),
@@ -3065,7 +3065,7 @@ var _ = Describe("Template", func() {
 
 				Expect(pod.Spec.Containers[0].VolumeMounts).ToNot(BeEmpty(), "Some mounts in manifest for 1st container")
 				Expect(pod.Spec.Containers[0].VolumeMounts).To(HaveLen(7), "7 mounts in manifest for 1st container")
-				Expect(pod.Spec.Containers[0].VolumeMounts[6].Name).To(Equal(volumeName), "1st mount in manifest for 1st container has correct name")
+				Expect(pod.Spec.Containers[0].VolumeMounts).To(ContainElement(HaveField("Name", volumeName)))
 
 				Expect(pod.Spec.Volumes).ToNot(BeEmpty(), "Found some volumes in manifest")
 				Expect(pod.Spec.Volumes).To(HaveLen(8), "Found 8 volumes in manifest")
@@ -3665,7 +3665,7 @@ var _ = Describe("Template", func() {
 						},
 					}))
 
-				Expect(pod.Spec.Containers[0].VolumeMounts[6].MountPath).To(Equal(k6tconfig.DownwardMetricDisksDir))
+				Expect(pod.Spec.Containers[0].VolumeMounts).To(ContainElement(mountPath("downardMetrics", k6tconfig.DownwardMetricDisksDir)))
 			})
 
 			It("Should add 1Mi memory overhead", func() {

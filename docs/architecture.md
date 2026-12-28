@@ -108,20 +108,21 @@ error prevents Pod creation. The controller does not change the returned Pod.
 Common selector options cover user placement, architecture, and CPU manager
 use. Stack selector options cover CPU models, features, machine types, and
 runtime capabilities. The renderer preserves the existing merge order.
-Volume helpers keep claim lookup and secret mounts in the common path.
-Separate runtime helpers add Libvirt volumes, backend-storage paths, and the
-Libvirt hugepage layout. These helpers keep the existing volume order.
-The stack memory helper applies the configured overhead ratio. The common
-memory helper then adds overhead from the extra calculators.
-Resource rendering accepts a list of stack devices. The in-tree helper
-supplies the current hypervisor device, or no device for emulation. Core
-still adds guest, network, and DRA resources.
-The in-tree compute helper returns the image, command, arguments, and runtime
-environment. Core adds the compute name, resources, mounts, and Pod policy.
-The helper keeps the separate provisioning command.
-The in-tree sidecar helper returns virtiofs containers with their socket volume
-and compute mount. Core adds these parts at their existing positions. Core
-still renders user hooks, container-disk containers, and common init containers.
+
+The three launcher entry points share `renderLaunchManifest`. It resolves
+the hook sidecar count and launcher settings, calls the in-tree `renderStack`
+once, and passes the relevant result fields to each renderer. The stack
+supplies the compute image, command (including the separate provisioning
+command), arguments, runtime environment, virtiofs sidecars, and stack
+selectors. Core keeps compute first and sets its name and Pod policy.
+
+Core adds supplementary memory overhead to the stack overhead (which already
+includes the configured ratio). The resource renderer uses that total and
+the stack device list alongside guest, network, and DRA resources. Core
+keeps claim lookup, guest storage, and secret mounts. The volume renderer
+appends one stack volume and mount layout after the core entries, keeping
+core parent mounts before their stack children. Core still renders
+user hooks, container-disk containers, and common init containers.
 
 ## Native Workloads
 

@@ -39,11 +39,11 @@ var _ = Describe("Container spec renderer", func() {
 			Expect(vsr.VolumeDevices()).To(BeEmpty())
 		})
 
-		It("to feature the private, public, ephemeral-disks, libvirt-runtime, and sockets mount points", func() {
+		It("to feature only common mount points", func() {
 			Expect(vsr.Mounts()).To(ConsistOf(defaultVolumeMounts()))
 		})
 
-		It("to feature the private, public, sockets, virt-bin-share-dir, libvirt-runtime, ephemeral, and container disk volumes", func() {
+		It("to feature only common volumes", func() {
 			Expect(vsr.Volumes()).To(ConsistOf(defaultVolumes()))
 		})
 	})
@@ -344,7 +344,8 @@ var _ = Describe("Container spec renderer", func() {
 			vmi := &v1.VirtualMachineInstance{}
 
 			var err error
-			vsr, err = NewVolumeRenderer(false, make(map[string]string), namespace, ephemeralDisk, containerDisk, virtShareDir, withBackendStorage(vmi, backendStoragePVC))
+			vsr, err = NewVolumeRenderer(false, make(map[string]string), namespace, ephemeralDisk, containerDisk, virtShareDir,
+				withBackendStorage(vmi, backendStoragePVC), withStackLayout(inTreeBackendStorageLayout(vmi)))
 			Expect(err).NotTo(HaveOccurred())
 
 			expectedMount := k8sv1.VolumeMount{
@@ -366,7 +367,8 @@ var _ = Describe("Container spec renderer", func() {
 			)
 
 			var err error
-			vsr, err = NewVolumeRenderer(false, make(map[string]string), namespace, ephemeralDisk, containerDisk, virtShareDir, withBackendStorage(vmi, backendStoragePVC))
+			vsr, err = NewVolumeRenderer(false, make(map[string]string), namespace, ephemeralDisk, containerDisk, virtShareDir,
+				withBackendStorage(vmi, backendStoragePVC), withStackLayout(inTreeBackendStorageLayout(vmi)))
 			Expect(err).NotTo(HaveOccurred())
 
 			expectedVolume := k8sv1.Volume{
@@ -403,7 +405,8 @@ var _ = Describe("Container spec renderer", func() {
 			vmi := libvmi.New(libvmi.WithTPM(true))
 
 			var err error
-			vsr, err = NewVolumeRenderer(false, make(map[string]string), namespace, ephemeralDisk, containerDisk, virtShareDir, withBackendStorage(vmi, backendStoragePVC))
+			vsr, err = NewVolumeRenderer(false, make(map[string]string), namespace, ephemeralDisk, containerDisk, virtShareDir,
+				withBackendStorage(vmi, backendStoragePVC), withStackLayout(inTreeBackendStorageLayout(vmi)))
 			Expect(err).NotTo(HaveOccurred())
 
 			expectedMount := k8sv1.VolumeMount{
@@ -438,9 +441,6 @@ func defaultVolumes() []k8sv1.Volume {
 			Name:         "virt-bin-share-dir",
 			VolumeSource: k8sv1.VolumeSource{EmptyDir: &k8sv1.EmptyDirVolumeSource{}},
 		}, {
-			Name:         "libvirt-runtime",
-			VolumeSource: k8sv1.VolumeSource{EmptyDir: &k8sv1.EmptyDirVolumeSource{}},
-		}, {
 			Name:         "ephemeral-disks",
 			VolumeSource: k8sv1.VolumeSource{EmptyDir: &k8sv1.EmptyDirVolumeSource{}},
 		}, {
@@ -458,7 +458,6 @@ func defaultVolumeMounts() []k8sv1.VolumeMount {
 		{Name: "public", MountPath: "/var/run/kubevirt"},
 		{Name: "ephemeral-disks", MountPath: "disk1"},
 		{Name: "container-disks", MountPath: "cdisk1", MountPropagation: &hostToContainerPropagation},
-		{Name: "libvirt-runtime", MountPath: "/var/run/libvirt"},
 		{Name: "sockets", MountPath: "dir1/sockets"},
 	}
 }

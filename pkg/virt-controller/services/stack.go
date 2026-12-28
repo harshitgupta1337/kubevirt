@@ -17,15 +17,15 @@ import (
 	"kubevirt.io/kubevirt/pkg/vmitrait"
 )
 
-type inTreeSidecarRenderResult struct {
-	containers    []k8sv1.Container
-	volumes       []k8sv1.Volume
-	computeMounts []k8sv1.VolumeMount
+type stackVolumeLayout struct {
+	volumes []k8sv1.Volume
+	mounts  []k8sv1.VolumeMount
 }
 
 type stackRenderResult struct {
 	compute      k8sv1.Container
-	sidecars     inTreeSidecarRenderResult
+	sidecars     []k8sv1.Container
+	volumes      stackVolumeLayout
 	nodeSelector map[string]string
 	overhead     resource.Quantity
 	devices      []k8sv1.ResourceName
@@ -40,24 +40,32 @@ func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launc
 
 	return stackRenderResult{
 		compute:      t.renderInTreeCompute(vmi, role, gracePeriodSeconds, hookSidecarCount, verbosity),
-		sidecars:     t.renderInTreeSidecars(vmi),
+		sidecars:     generateVirtioFSContainers(vmi, t.launcherImage, t.clusterConfig),
+		volumes:      renderInTreeVolumeLayout(vmi),
 		nodeSelector: selectors.podNodeSelectors,
 		overhead:     calculateStackMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources),
 		devices:      t.inTreeStackDevices(),
 	}
 }
 
-func (t *TemplateService) renderInTreeSidecars(vmi *v1.VirtualMachineInstance) inTreeSidecarRenderResult {
-	result := inTreeSidecarRenderResult{
-		containers: generateVirtioFSContainers(vmi, t.launcherImage, t.clusterConfig),
+func renderInTreeVolumeLayout(vmi *v1.VirtualMachineInstance) stackVolumeLayout {
+	layout := stackVolumeLayout{
+		volumes: []k8sv1.Volume{emptyDirVolume("libvirt-runtime")},
+		mounts:  []k8sv1.VolumeMount{mountPath("libvirt-runtime", "/var/run/libvirt")},
+	}
+	backendStorage := inTreeBackendStorageLayout(vmi)
+	layout.volumes = append(layout.volumes, backendStorage.volumes...)
+	layout.mounts = append(layout.mounts, backendStorage.mounts...)
+	if hasHugePages(vmi) {
+		hugepages := inTreeHugepagesLayout()
+		layout.volumes = append(layout.volumes, hugepages.volumes...)
+		layout.mounts = append(layout.mounts, hugepages.mounts...)
 	}
 	if vmitrait.IsVMIVirtiofsEnabled(vmi) {
-		result.volumes = []k8sv1.Volume{emptyDirVolume(virtiofs.VirtioFSContainers)}
-		result.computeMounts = []k8sv1.VolumeMount{
-			mountPath(virtiofs.VirtioFSContainers, virtiofs.VirtioFSContainersMountBaseDir),
-		}
+		layout.volumes = append(layout.volumes, emptyDirVolume(virtiofs.VirtioFSContainers))
+		layout.mounts = append(layout.mounts, mountPath(virtiofs.VirtioFSContainers, virtiofs.VirtioFSContainersMountBaseDir))
 	}
-	return result
+	return layout
 }
 
 func (t *TemplateService) renderInTreeCompute(vmi *v1.VirtualMachineInstance, role launcherPodRole, gracePeriodSeconds int64, hookSidecarCount int, verbosity uint) k8sv1.Container {

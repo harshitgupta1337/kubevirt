@@ -507,7 +507,7 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		return nil, err
 	}
 
-	volumeRenderer, err := t.newVolumeRenderer(vmi, imageIDs, namespace, requestedHookSidecarList, backendStoragePVCName, stack.sidecars)
+	volumeRenderer, err := t.newVolumeRenderer(vmi, imageIDs, namespace, requestedHookSidecarList, backendStoragePVCName, stack.volumes)
 	if err != nil {
 		return nil, err
 	}
@@ -537,7 +537,7 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		}
 	}
 
-	containers = append(containers, stack.sidecars.containers...)
+	containers = append(containers, stack.sidecars...)
 
 	var sidecarVolumes []k8sv1.Volume
 	for i, requestedHookSidecar := range requestedHookSidecarList {
@@ -952,7 +952,7 @@ func (t *TemplateService) newContainerSpecRenderer(vmi *v1.VirtualMachineInstanc
 	return containerRenderer
 }
 
-func (t *TemplateService) newVolumeRenderer(vmi *v1.VirtualMachineInstance, imageIDs map[string]string, namespace string, requestedHookSidecarList hooks.HookSidecarList, backendStoragePVCName string, stackSidecars inTreeSidecarRenderResult) (*VolumeRenderer, error) {
+func (t *TemplateService) newVolumeRenderer(vmi *v1.VirtualMachineInstance, imageIDs map[string]string, namespace string, requestedHookSidecarList hooks.HookSidecarList, backendStoragePVCName string, stackLayout stackVolumeLayout) (*VolumeRenderer, error) {
 	imageVolumeFeatureGateEnabled := t.clusterConfig.IsFeatureGateEnabled(featuregate.ImageVolume)
 	volumeOpts := []VolumeRendererOption{
 		withVMIConfigVolumes(vmi.Spec.Domain.Devices.Disks, vmi.Spec.Volumes),
@@ -973,7 +973,6 @@ func (t *TemplateService) newVolumeRenderer(vmi *v1.VirtualMachineInstance, imag
 	if hasHugePages(vmi) {
 		volumeOpts = append(volumeOpts, withHugepages())
 	}
-
 	if !vmi.Spec.Domain.Devices.DisableHotplug {
 		volumeOpts = append(volumeOpts, withHotplugSupport(t.hotplugDiskDir))
 	}
@@ -987,11 +986,8 @@ func (t *TemplateService) newVolumeRenderer(vmi *v1.VirtualMachineInstance, imag
 		volumeOpts = append(volumeOpts, withNetworkDeviceInfoMapAnnotation())
 	}
 
-	volumeOpts = append(volumeOpts, func(renderer *VolumeRenderer) error {
-		renderer.podVolumeMounts = append(renderer.podVolumeMounts, stackSidecars.computeMounts...)
-		renderer.podVolumes = append(renderer.podVolumes, stackSidecars.volumes...)
-		return nil
-	})
+	// Core mounts such as /dev/hugepages must precede their stack children.
+	volumeOpts = append(volumeOpts, withStackLayout(stackLayout))
 
 	volumeRenderer, err := NewVolumeRenderer(
 		imageVolumeFeatureGateEnabled,
