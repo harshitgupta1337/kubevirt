@@ -234,6 +234,7 @@ var _ = Describe("Template", func() {
 		It("keeps stack selectors out of common placement options", func() {
 			config, kvStore, svc = configFactory(defaultArch)
 			vmi := libvmi.New(libvmi.WithCPUModel("Broadwell"), libvmi.WithDedicatedCPUPlacement())
+			vmi.Namespace = "default"
 			vmi.Spec.Architecture = "amd64"
 			modelLabel := v1.CPUModelLabel + "Broadwell"
 			common := NewNodeSelectorRenderer(
