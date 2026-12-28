@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	k8sv1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/log"
 
@@ -22,6 +23,30 @@ type inTreeSidecarRenderResult struct {
 	computeMounts []k8sv1.VolumeMount
 }
 
+type stackRenderResult struct {
+	compute      k8sv1.Container
+	sidecars     inTreeSidecarRenderResult
+	nodeSelector map[string]string
+	overhead     resource.Quantity
+	devices      []k8sv1.ResourceName
+}
+
+func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launcherPodRole, gracePeriodSeconds int64, hookSidecarCount int, verbosity uint) stackRenderResult {
+	selectors := NodeSelectorRenderer{podNodeSelectors: make(map[string]string)}
+	for _, option := range t.stackNodeSelectorOptions(vmi) {
+		option(&selectors)
+	}
+	selectors.applyStackSelectors()
+
+	return stackRenderResult{
+		compute:      t.renderInTreeCompute(vmi, role, gracePeriodSeconds, hookSidecarCount, verbosity),
+		sidecars:     t.renderInTreeSidecars(vmi),
+		nodeSelector: selectors.podNodeSelectors,
+		overhead:     calculateStackMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources),
+		devices:      t.inTreeStackDevices(),
+	}
+}
+
 func (t *TemplateService) renderInTreeSidecars(vmi *v1.VirtualMachineInstance) inTreeSidecarRenderResult {
 	result := inTreeSidecarRenderResult{
 		containers: generateVirtioFSContainers(vmi, t.launcherImage, t.clusterConfig),
@@ -35,7 +60,7 @@ func (t *TemplateService) renderInTreeSidecars(vmi *v1.VirtualMachineInstance) i
 	return result
 }
 
-func (t *TemplateService) renderInTreeCompute(vmi *v1.VirtualMachineInstance, role launcherPodRole, gracePeriodSeconds int64, hookSidecarCount int) (k8sv1.Container, uint, error) {
+func (t *TemplateService) renderInTreeCompute(vmi *v1.VirtualMachineInstance, role launcherPodRole, gracePeriodSeconds int64, hookSidecarCount int, verbosity uint) k8sv1.Container {
 	compute := k8sv1.Container{Image: t.launcherImage}
 	if role == launcherPodTemporary {
 		log.DefaultLogger().Infof("RUNNING doppleganger pod for %s", vmi.Name)
@@ -94,24 +119,16 @@ func (t *TemplateService) renderInTreeCompute(vmi *v1.VirtualMachineInstance, ro
 		compute.Args = append(compute.Args, "--simulate-crash")
 	}
 
-	virtLauncherLogVerbosity := t.clusterConfig.GetVirtLauncherVerbosity()
-	if verbosity, isSet := vmi.Labels[logVerbosity]; isSet || virtLauncherLogVerbosity != virtconfig.DefaultVirtLauncherLogVerbosity {
-		verbosityStr := fmt.Sprint(virtLauncherLogVerbosity)
-		if isSet {
-			verbosityStr = verbosity
-			verbosityInt, err := strconv.Atoi(verbosity)
-			if err != nil {
-				return k8sv1.Container{}, 0, fmt.Errorf("verbosity %s cannot cast to int: %v", verbosity, err)
-			}
-			virtLauncherLogVerbosity = uint(verbosityInt)
-		}
-		compute.Env = append(compute.Env, k8sv1.EnvVar{Name: util.ENV_VAR_VIRT_LAUNCHER_LOG_VERBOSITY, Value: verbosityStr})
+	if label, exists := vmi.Labels[logVerbosity]; exists {
+		compute.Env = append(compute.Env, k8sv1.EnvVar{Name: util.ENV_VAR_VIRT_LAUNCHER_LOG_VERBOSITY, Value: label})
+	} else if verbosity != virtconfig.DefaultVirtLauncherLogVerbosity {
+		compute.Env = append(compute.Env, k8sv1.EnvVar{Name: util.ENV_VAR_VIRT_LAUNCHER_LOG_VERBOSITY, Value: fmt.Sprint(verbosity)})
 	}
-	if labelValue, ok := vmi.Labels[debugLogs]; (ok && strings.EqualFold(labelValue, "true")) || virtLauncherLogVerbosity > util.EXT_LOG_VERBOSITY_THRESHOLD {
+	if labelValue, ok := vmi.Labels[debugLogs]; (ok && strings.EqualFold(labelValue, "true")) || verbosity > util.EXT_LOG_VERBOSITY_THRESHOLD {
 		compute.Env = append(compute.Env, k8sv1.EnvVar{Name: util.ENV_VAR_LIBVIRT_DEBUG_LOGS, Value: "1"})
 	}
-	if labelValue, ok := vmi.Labels[virtiofsDebugLogs]; (ok && strings.EqualFold(labelValue, "true")) || virtLauncherLogVerbosity > util.EXT_LOG_VERBOSITY_THRESHOLD {
+	if labelValue, ok := vmi.Labels[virtiofsDebugLogs]; (ok && strings.EqualFold(labelValue, "true")) || verbosity > util.EXT_LOG_VERBOSITY_THRESHOLD {
 		compute.Env = append(compute.Env, k8sv1.EnvVar{Name: envVarVirtiofsDebugLogs, Value: "1"})
 	}
-	return compute, virtLauncherLogVerbosity, nil
+	return compute
 }

@@ -362,8 +362,7 @@ func (t *TemplateService) RenderLaunchManifestNoVm(vmi *v1.VirtualMachineInstanc
 		}
 		backendStoragePVCName = backendStoragePVC.Name
 	}
-	memoryOverhead := CalculateMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources, t.memoryOverheadCalculators...)
-	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodTemporary, memoryOverhead)
+	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodTemporary)
 }
 
 func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance, migration *v1.VirtualMachineInstanceMigration, sourcePod *k8sv1.Pod, source MigrationContext, configurators ...PodConfigurator) (*k8sv1.Pod, error) {
@@ -383,8 +382,7 @@ func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance
 		}
 		backendStoragePVCName = backendStoragePVC.Name
 	}
-	memoryOverhead := CalculateMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources, t.memoryOverheadCalculators...)
-	targetPod, err := t.renderLaunchManifest(vmi, reproducibleImageIDs, backendStoragePVCName, launcherPodMigrationTarget, memoryOverhead)
+	targetPod, err := t.renderLaunchManifest(vmi, reproducibleImageIDs, backendStoragePVCName, launcherPodMigrationTarget)
 	if err != nil {
 		return nil, err
 	}
@@ -418,8 +416,7 @@ func (t *TemplateService) RenderLaunchManifest(vmi *v1.VirtualMachineInstance) (
 		}
 		backendStoragePVCName = backendStoragePVC.Name
 	}
-	memoryOverhead := CalculateMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources, t.memoryOverheadCalculators...)
-	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodVM, memoryOverhead)
+	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodVM)
 }
 
 func generateQemuTimeoutWithJitter(qemuTimeoutBaseSeconds int) string {
@@ -449,7 +446,7 @@ func computePodSecurityContext(vmi *v1.VirtualMachineInstance, seccomp *k8sv1.Se
 	return psc
 }
 
-func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, imageIDs map[string]string, backendStoragePVCName string, role launcherPodRole, memoryOverhead resource.Quantity) (*k8sv1.Pod, error) {
+func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, imageIDs map[string]string, backendStoragePVCName string, role launcherPodRole) (*k8sv1.Pod, error) {
 	precond.MustNotBeNil(vmi)
 	domain := precond.MustNotBeEmpty(vmi.GetObjectMeta().GetName())
 	namespace := precond.MustNotBeEmpty(vmi.GetObjectMeta().GetNamespace())
@@ -489,12 +486,6 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		})
 	}
 
-	resourceRenderer, err := t.newResourceRenderer(vmi, memoryOverhead, cpusFromDRA, t.inTreeStackDevices())
-	if err != nil {
-		return nil, err
-	}
-	resources := resourceRenderer.ResourceRequirements()
-
 	var requestedHookSidecarList hooks.HookSidecarList
 	for _, sidecarCreator := range t.sidecarCreators {
 		sidecars, err := sidecarCreator(vmi, t.clusterConfig.GetConfig())
@@ -504,18 +495,24 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		requestedHookSidecarList = append(requestedHookSidecarList, sidecars...)
 	}
 
-	stackCompute, virtLauncherLogVerbosity, err := t.renderInTreeCompute(vmi, role, gracePeriodSeconds, len(requestedHookSidecarList))
+	virtLauncherLogVerbosity, err := t.resolveLauncherLogVerbosity(vmi)
+	if err != nil {
+		return nil, err
+	}
+	stack := t.renderStack(vmi, role, gracePeriodSeconds, len(requestedHookSidecarList), virtLauncherLogVerbosity)
+
+	memoryOverhead := addCommonMemoryOverhead(vmi, stack.overhead, t.memoryOverheadCalculators...)
+	resourceRenderer, err := t.newResourceRenderer(vmi, memoryOverhead, cpusFromDRA, stack.devices)
 	if err != nil {
 		return nil, err
 	}
 
-	stackSidecars := t.renderInTreeSidecars(vmi)
-	volumeRenderer, err := t.newVolumeRenderer(vmi, imageIDs, namespace, requestedHookSidecarList, backendStoragePVCName, stackSidecars)
+	volumeRenderer, err := t.newVolumeRenderer(vmi, imageIDs, namespace, requestedHookSidecarList, backendStoragePVCName, stack.sidecars)
 	if err != nil {
 		return nil, err
 	}
 
-	compute := t.newContainerSpecRenderer(vmi, stackCompute, volumeRenderer, resources, userId).Render()
+	compute := t.newContainerSpecRenderer(vmi, stack.compute, volumeRenderer, resourceRenderer.ResourceRequirements(), userId).Render()
 
 	compute.Env = append(compute.Env, k8sv1.EnvVar{
 		Name: envVarPodName,
@@ -540,7 +537,7 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		}
 	}
 
-	containers = append(containers, stackSidecars.containers...)
+	containers = append(containers, stack.sidecars.containers...)
 
 	var sidecarVolumes []k8sv1.Volume
 	for i, requestedHookSidecar := range requestedHookSidecarList {
@@ -709,7 +706,7 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 			RestartPolicy:                 k8sv1.RestartPolicyNever,
 			Containers:                    containers,
 			InitContainers:                initContainers,
-			NodeSelector:                  t.newNodeSelectorRenderer(vmi, cpusFromDRA).Render(),
+			NodeSelector:                  t.renderNodeSelector(vmi, cpusFromDRA, stack.nodeSelector),
 			Volumes:                       volumeRenderer.Volumes(),
 			ImagePullSecrets:              imagePullSecrets,
 			DNSConfig:                     vmi.Spec.DNSConfig,
@@ -774,14 +771,26 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 	return &pod, nil
 }
 
-func (t *TemplateService) newNodeSelectorRenderer(vmi *v1.VirtualMachineInstance, cpusFromDRA bool) *NodeSelectorRenderer {
-	opts := append(t.commonNodeSelectorOptions(vmi, cpusFromDRA), t.stackNodeSelectorOptions(vmi)...)
-	return NewNodeSelectorRenderer(
+func (t *TemplateService) resolveLauncherLogVerbosity(vmi *v1.VirtualMachineInstance) (uint, error) {
+	if label, exists := vmi.Labels[logVerbosity]; exists {
+		value, err := strconv.Atoi(label)
+		if err != nil {
+			return 0, fmt.Errorf("verbosity %s cannot cast to int: %v", label, err)
+		}
+		return uint(value), nil
+	}
+	return t.clusterConfig.GetVirtLauncherVerbosity(), nil
+}
+
+func (t *TemplateService) renderNodeSelector(vmi *v1.VirtualMachineInstance, cpusFromDRA bool, stackSelector map[string]string) map[string]string {
+	selectors := NewNodeSelectorRenderer(
 		vmi.Spec.NodeSelector,
 		t.clusterConfig.GetNodeSelectors(),
 		vmi.Spec.Architecture,
-		opts...,
-	)
+		t.commonNodeSelectorOptions(vmi, cpusFromDRA)...,
+	).Render()
+	maps.Copy(selectors, stackSelector)
+	return selectors
 }
 
 func (t *TemplateService) commonNodeSelectorOptions(vmi *v1.VirtualMachineInstance, cpusFromDRA bool) []NodeSelectorRendererOption {

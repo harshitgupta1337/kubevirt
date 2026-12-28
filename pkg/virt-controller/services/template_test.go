@@ -235,6 +235,7 @@ var _ = Describe("Template", func() {
 			config, kvStore, svc = configFactory(defaultArch)
 			vmi := libvmi.New(libvmi.WithCPUModel("Broadwell"), libvmi.WithDedicatedCPUPlacement())
 			vmi.Spec.Architecture = "amd64"
+			modelLabel := v1.CPUModelLabel + "Broadwell"
 			common := NewNodeSelectorRenderer(
 				map[string]string{"placement": "user"}, nil, vmi.Spec.Architecture,
 				svc.commonNodeSelectorOptions(vmi, false)...,
@@ -242,9 +243,11 @@ var _ = Describe("Template", func() {
 			Expect(common).To(HaveKeyWithValue("placement", "user"))
 			Expect(common).To(HaveKeyWithValue(k8sv1.LabelArchStable, "amd64"))
 			Expect(common).To(HaveKeyWithValue(v1.CPUManager, "true"))
-			Expect(common).NotTo(HaveKey(v1.CPUModelLabel + "Broadwell"))
-			Expect(svc.newNodeSelectorRenderer(vmi, false).Render()).
-				To(HaveKeyWithValue(v1.CPUModelLabel+"Broadwell", "true"))
+			Expect(common).NotTo(HaveKey(modelLabel))
+			vmi.Spec.NodeSelector = map[string]string{modelLabel: "false"}
+			pod, err := svc.RenderLaunchManifest(vmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(modelLabel, "true"))
 		})
 
 		It("applies migration preparation in order and stops on a preparation error", func() {
