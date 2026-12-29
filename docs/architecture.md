@@ -99,10 +99,13 @@ High level resources for VMI can be:
 ## Launcher Pod rendering
 
 The migration controller resolves source-node labels and source-Pod selectors.
-It passes these snapshots to the rendering code through `MigrationContext`.
-The rendering code keeps CPU label rules separate from controller state reads.
-`RenderMigrationManifest` applies migration metadata and CPU constraints.
-It then runs core `PodConfigurator` functions for affinity, SELinux, and test
+It passes these snapshots through `MigrationContext` to the stack renderer.
+Only the migration-target role uses them. The in-tree stack derives migration
+CPU selectors from the snapshots and uses the source vendor only when no
+target selector already specifies one. Core merges the migration's additional
+placement selectors before the normal and migration-specific stack selectors.
+`RenderMigrationManifest` adds migration metadata and then runs core
+`PodConfigurator` functions for affinity, SELinux, and test
 image overrides. Configurators must not read external state. A configurator
 error prevents Pod creation. The controller does not change the returned Pod.
 Common selector options cover user placement, architecture, and CPU manager

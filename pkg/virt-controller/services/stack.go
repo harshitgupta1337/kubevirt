@@ -2,6 +2,7 @@ package services
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 
@@ -31,12 +32,17 @@ type stackRenderResult struct {
 	devices      []k8sv1.ResourceName
 }
 
-func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launcherPodRole, gracePeriodSeconds int64, hookSidecarCount int, verbosity uint) stackRenderResult {
+func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launcherPodRole, migration MigrationContext, placementSelectors map[string]string, gracePeriodSeconds int64, hookSidecarCount int, verbosity uint) (stackRenderResult, error) {
 	selectors := NodeSelectorRenderer{podNodeSelectors: make(map[string]string)}
 	for _, option := range t.stackNodeSelectorOptions(vmi) {
 		option(&selectors)
 	}
 	selectors.applyStackSelectors()
+	if role == launcherPodMigrationTarget {
+		if err := renderInTreeMigrationCPUSelectors(vmi, migration, placementSelectors, selectors.podNodeSelectors); err != nil {
+			return stackRenderResult{}, err
+		}
+	}
 
 	return stackRenderResult{
 		compute:      t.renderInTreeCompute(vmi, role, gracePeriodSeconds, hookSidecarCount, verbosity),
@@ -45,7 +51,54 @@ func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launc
 		nodeSelector: selectors.podNodeSelectors,
 		overhead:     calculateStackMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources),
 		devices:      t.inTreeStackDevices(),
+	}, nil
+}
+
+func renderInTreeMigrationCPUSelectors(vmi *v1.VirtualMachineInstance, migration MigrationContext, placementSelectors, stackSelectors map[string]string) error {
+	if cpu := vmi.Spec.Domain.CPU; cpu != nil && cpu.Model == v1.CPUModeHostModel {
+		selectors := make(map[string]string)
+		if !migration.decentralizedTarget {
+			for key, value := range migration.SourcePodNodeSelectors {
+				if strings.Contains(key, v1.CPUFeatureLabel) || strings.Contains(key, v1.SupportedHostModelMigrationCPU) {
+					selectors[key] = value
+				}
+			}
+		}
+		if len(selectors) == 0 {
+			var hostModel, hostModelValue string
+			for key, value := range migration.SourceNodeLabels {
+				if model, ok := strings.CutPrefix(key, v1.HostModelCPULabel); ok {
+					hostModel, hostModelValue = model, value
+				}
+				if feature, ok := strings.CutPrefix(key, v1.HostModelRequiredFeaturesLabel); ok {
+					selectors[v1.CPUFeatureLabel+feature] = value
+				}
+			}
+			if hostModel == "" {
+				return fmt.Errorf("unable to locate host cpu model, does not contain label \"%s\" with information", v1.HostModelCPULabel)
+			}
+			modelSelector := v1.SupportedHostModelMigrationCPU + hostModel
+			selectors[modelSelector] = hostModelValue
+			log.Log.Object(vmi).V(5).Infof("cpu model label selector (\"%s\") defined for migration target pod", modelSelector)
+		}
+		maps.Copy(stackSelectors, selectors)
 	}
+
+	// Use the source vendor only when no target selector already specifies one.
+	for _, selectors := range []map[string]string{placementSelectors, stackSelectors} {
+		for key := range selectors {
+			if strings.HasPrefix(key, v1.CPUModelVendorLabel) {
+				return nil
+			}
+		}
+	}
+	for key := range migration.SourceNodeLabels {
+		if strings.HasPrefix(key, v1.CPUModelVendorLabel) {
+			stackSelectors[key] = "true"
+			break
+		}
+	}
+	return nil
 }
 
 func renderInTreeVolumeLayout(vmi *v1.VirtualMachineInstance) stackVolumeLayout {

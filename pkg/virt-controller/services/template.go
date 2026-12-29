@@ -362,7 +362,7 @@ func (t *TemplateService) RenderLaunchManifestNoVm(vmi *v1.VirtualMachineInstanc
 		}
 		backendStoragePVCName = backendStoragePVC.Name
 	}
-	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodTemporary)
+	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodTemporary, MigrationContext{})
 }
 
 func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance, migration *v1.VirtualMachineInstanceMigration, sourcePod *k8sv1.Pod, source MigrationContext, configurators ...PodConfigurator) (*k8sv1.Pod, error) {
@@ -382,23 +382,16 @@ func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance
 		}
 		backendStoragePVCName = backendStoragePVC.Name
 	}
-	targetPod, err := t.renderLaunchManifest(vmi, reproducibleImageIDs, backendStoragePVCName, launcherPodMigrationTarget)
+	source.addedNodeSelector = migration.Spec.AddedNodeSelector
+	source.decentralizedTarget = migration.IsDecentralizedTarget()
+	targetPod, err := t.renderLaunchManifest(vmi, reproducibleImageIDs, backendStoragePVCName, launcherPodMigrationTarget, source)
 	if err != nil {
 		return nil, err
 	}
 
-	nodeSelector := maps.Clone(migration.Spec.AddedNodeSelector)
-	if nodeSelector == nil {
-		nodeSelector = make(map[string]string)
-	}
-	maps.Copy(nodeSelector, targetPod.Spec.NodeSelector)
-	targetPod.Spec.NodeSelector = nodeSelector
 	targetPod.Labels[v1.MigrationJobLabel] = string(migration.UID)
 	targetPod.Annotations[v1.MigrationJobNameAnnotation] = migration.Name
 
-	if err := PrepareMigrationCPUSelectors(vmi, migration, targetPod, source); err != nil {
-		return nil, err
-	}
 	for _, configure := range configurators {
 		if err := configure(targetPod); err != nil {
 			return nil, err
@@ -416,7 +409,7 @@ func (t *TemplateService) RenderLaunchManifest(vmi *v1.VirtualMachineInstance) (
 		}
 		backendStoragePVCName = backendStoragePVC.Name
 	}
-	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodVM)
+	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodVM, MigrationContext{})
 }
 
 func generateQemuTimeoutWithJitter(qemuTimeoutBaseSeconds int) string {
@@ -446,7 +439,7 @@ func computePodSecurityContext(vmi *v1.VirtualMachineInstance, seccomp *k8sv1.Se
 	return psc
 }
 
-func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, imageIDs map[string]string, backendStoragePVCName string, role launcherPodRole) (*k8sv1.Pod, error) {
+func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, imageIDs map[string]string, backendStoragePVCName string, role launcherPodRole, migration MigrationContext) (*k8sv1.Pod, error) {
 	precond.MustNotBeNil(vmi)
 	domain := precond.MustNotBeEmpty(vmi.GetObjectMeta().GetName())
 	namespace := precond.MustNotBeEmpty(vmi.GetObjectMeta().GetNamespace())
@@ -499,7 +492,17 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 	if err != nil {
 		return nil, err
 	}
-	stack := t.renderStack(vmi, role, gracePeriodSeconds, len(requestedHookSidecarList), virtLauncherLogVerbosity)
+	nodeSelector := t.renderPlacementSelectors(vmi, cpusFromDRA)
+	if role == launcherPodMigrationTarget && len(migration.addedNodeSelector) != 0 {
+		added := maps.Clone(migration.addedNodeSelector)
+		maps.Copy(added, nodeSelector)
+		nodeSelector = added
+	}
+	stack, err := t.renderStack(vmi, role, migration, nodeSelector, gracePeriodSeconds, len(requestedHookSidecarList), virtLauncherLogVerbosity)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(nodeSelector, stack.nodeSelector)
 
 	memoryOverhead := addCommonMemoryOverhead(vmi, stack.overhead, t.memoryOverheadCalculators...)
 	resourceRenderer, err := t.newResourceRenderer(vmi, memoryOverhead, cpusFromDRA, stack.devices)
@@ -706,7 +709,7 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 			RestartPolicy:                 k8sv1.RestartPolicyNever,
 			Containers:                    containers,
 			InitContainers:                initContainers,
-			NodeSelector:                  t.renderNodeSelector(vmi, cpusFromDRA, stack.nodeSelector),
+			NodeSelector:                  nodeSelector,
 			Volumes:                       volumeRenderer.Volumes(),
 			ImagePullSecrets:              imagePullSecrets,
 			DNSConfig:                     vmi.Spec.DNSConfig,
@@ -782,15 +785,13 @@ func (t *TemplateService) resolveLauncherLogVerbosity(vmi *v1.VirtualMachineInst
 	return t.clusterConfig.GetVirtLauncherVerbosity(), nil
 }
 
-func (t *TemplateService) renderNodeSelector(vmi *v1.VirtualMachineInstance, cpusFromDRA bool, stackSelector map[string]string) map[string]string {
-	selectors := NewNodeSelectorRenderer(
+func (t *TemplateService) renderPlacementSelectors(vmi *v1.VirtualMachineInstance, cpusFromDRA bool) map[string]string {
+	return NewNodeSelectorRenderer(
 		vmi.Spec.NodeSelector,
 		t.clusterConfig.GetNodeSelectors(),
 		vmi.Spec.Architecture,
 		t.commonNodeSelectorOptions(vmi, cpusFromDRA)...,
 	).Render()
-	maps.Copy(selectors, stackSelector)
-	return selectors
 }
 
 func (t *TemplateService) commonNodeSelectorOptions(vmi *v1.VirtualMachineInstance, cpusFromDRA bool) []NodeSelectorRendererOption {

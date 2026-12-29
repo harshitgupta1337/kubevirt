@@ -86,9 +86,9 @@ var _ = Describe("Migration CPU rendering", func() {
 				v1.CPUFeatureLabel + "original-feature":        "true",
 			},
 		}
-		pod := &k8sv1.Pod{Spec: k8sv1.PodSpec{NodeSelector: map[string]string{}}}
-		Expect(PrepareMigrationCPUSelectors(vmi, &v1.VirtualMachineInstanceMigration{}, pod, source)).To(Succeed())
-		Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{
+		selectors := map[string]string{}
+		Expect(renderInTreeMigrationCPUSelectors(vmi, source, nil, selectors)).To(Succeed())
+		Expect(selectors).To(Equal(map[string]string{
 			v1.SupportedHostModelMigrationCPU + "original": "true",
 			v1.CPUFeatureLabel + "original-feature":        "true",
 			v1.CPUModelVendorLabel + "Intel":               "true",
@@ -97,19 +97,17 @@ var _ = Describe("Migration CPU rendering", func() {
 
 	It("derives decentralized requirements from transferred source labels", func() {
 		vmi := libvmi.New(libvmi.WithCPUModel(v1.CPUModeHostModel))
-		migration := &v1.VirtualMachineInstanceMigration{Spec: v1.VirtualMachineInstanceMigrationSpec{
-			Receive: &v1.VirtualMachineInstanceMigrationTarget{},
-		}}
 		source := MigrationContext{
 			SourceNodeLabels: map[string]string{
 				v1.HostModelCPULabel + "Broadwell":       "true",
 				v1.HostModelRequiredFeaturesLabel + "ss": "true",
 			},
 			SourcePodNodeSelectors: map[string]string{v1.SupportedHostModelMigrationCPU + "synthetic": "true"},
+			decentralizedTarget:    true,
 		}
-		pod := &k8sv1.Pod{Spec: k8sv1.PodSpec{NodeSelector: map[string]string{}}}
-		Expect(PrepareMigrationCPUSelectors(vmi, migration, pod, source)).To(Succeed())
-		Expect(pod.Spec.NodeSelector).To(Equal(map[string]string{
+		selectors := map[string]string{}
+		Expect(renderInTreeMigrationCPUSelectors(vmi, source, nil, selectors)).To(Succeed())
+		Expect(selectors).To(Equal(map[string]string{
 			v1.SupportedHostModelMigrationCPU + "Broadwell": "true",
 			v1.CPUFeatureLabel + "ss":                       "true",
 		}))
@@ -117,8 +115,7 @@ var _ = Describe("Migration CPU rendering", func() {
 
 	It("rejects a missing initial host model", func() {
 		vmi := libvmi.New(libvmi.WithCPUModel(v1.CPUModeHostModel))
-		pod := &k8sv1.Pod{Spec: k8sv1.PodSpec{NodeSelector: map[string]string{}}}
-		Expect(PrepareMigrationCPUSelectors(vmi, &v1.VirtualMachineInstanceMigration{}, pod, MigrationContext{})).
+		Expect(renderInTreeMigrationCPUSelectors(vmi, MigrationContext{}, nil, map[string]string{})).
 			To(MatchError(ContainSubstring("unable to locate host cpu model")))
 	})
 })
@@ -255,19 +252,32 @@ var _ = Describe("Template", func() {
 			config, kvStore, svc = configFactory(defaultArch)
 			vmi := api.NewMinimalVMI("migration-preparation")
 			vmi.Spec.NodeSelector = map[string]string{"placement": "vmi"}
+			vmi.Spec.Domain.CPU = &v1.CPU{Model: v1.CPUModeHostModel}
+			modelSelector := v1.SupportedHostModelMigrationCPU + "Broadwell"
+			targetVendor := v1.CPUModelVendorLabel + "Intel"
+			sourceVendor := v1.CPUModelVendorLabel + "AMD"
 			migration := &v1.VirtualMachineInstanceMigration{
 				ObjectMeta: metav1.ObjectMeta{Name: "migration", UID: "migration-uid"},
 				Spec: v1.VirtualMachineInstanceMigrationSpec{
-					AddedNodeSelector: map[string]string{"placement": "migration", "extra": "true"},
+					AddedNodeSelector: map[string]string{
+						"placement": "migration", "extra": "true", modelSelector: "false", targetVendor: "true",
+					},
 				},
 			}
+			source := MigrationContext{SourceNodeLabels: map[string]string{
+				v1.HostModelCPULabel + "Broadwell": "true",
+				sourceVendor:                       "true",
+			}}
 			preparationErr := errors.New("preparation failed")
-			pod, err := svc.RenderMigrationManifest(vmi, migration, &k8sv1.Pod{}, MigrationContext{},
+			pod, err := svc.RenderMigrationManifest(vmi, migration, &k8sv1.Pod{}, source,
 				func(pod *k8sv1.Pod) error {
 					Expect(pod.Labels).To(HaveKeyWithValue(v1.MigrationJobLabel, "migration-uid"))
 					Expect(pod.Annotations).To(HaveKeyWithValue(v1.MigrationJobNameAnnotation, "migration"))
 					Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("placement", "vmi"))
 					Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("extra", "true"))
+					Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(modelSelector, "true"))
+					Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(targetVendor, "true"))
+					Expect(pod.Spec.NodeSelector).NotTo(HaveKey(sourceVendor))
 					return preparationErr
 				},
 				func(*k8sv1.Pod) error {
@@ -278,7 +288,25 @@ var _ = Describe("Template", func() {
 			Expect(err).To(MatchError(preparationErr))
 			Expect(pod).To(BeNil())
 			Expect(migration.Spec.AddedNodeSelector["placement"]).To(Equal("migration"))
+			Expect(migration.Spec.AddedNodeSelector[modelSelector]).To(Equal("false"))
 		})
+
+		DescribeTable("ignores migration context for non-migration roles", func(role launcherPodRole) {
+			config, kvStore, svc = configFactory(defaultArch)
+			vmi := api.NewMinimalVMI("non-migration")
+			vmi.Spec.Domain.CPU = &v1.CPU{Model: v1.CPUModeHostModel}
+			source := MigrationContext{
+				SourceNodeLabels:  map[string]string{v1.CPUModelVendorLabel + "Intel": "true"},
+				addedNodeSelector: map[string]string{"migration-only": "true"},
+			}
+			pod, err := svc.renderLaunchManifest(vmi, nil, "", role, source)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pod.Spec.NodeSelector).NotTo(HaveKey("migration-only"))
+			Expect(pod.Spec.NodeSelector).NotTo(HaveKey(v1.CPUModelVendorLabel + "Intel"))
+		},
+			Entry("launcher VM", launcherPodVM),
+			Entry("temporary launcher", launcherPodTemporary),
+		)
 
 		newMinimalWithContainerDisk := func(name string) *v1.VirtualMachineInstance {
 			vmi := api.NewMinimalVMI(name)
