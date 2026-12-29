@@ -88,11 +88,10 @@ var _ = Describe("Migration CPU rendering", func() {
 			},
 		}
 		selectors := map[string]string{}
-		Expect(renderInTreeMigrationCPUSelectors(vmi, source, nil, selectors)).To(Succeed())
+		Expect(renderInTreeMigrationCPUSelectors(vmi, source, selectors)).To(Succeed())
 		Expect(selectors).To(Equal(map[string]string{
 			v1.SupportedHostModelMigrationCPU + "original": "true",
 			v1.CPUFeatureLabel + "original-feature":        "true",
-			v1.CPUModelVendorLabel + "Intel":               "true",
 		}))
 	})
 
@@ -109,7 +108,7 @@ var _ = Describe("Migration CPU rendering", func() {
 			SourcePodNodeSelectors: map[string]string{v1.SupportedHostModelMigrationCPU + "synthetic": "true"},
 		}
 		selectors := map[string]string{}
-		Expect(renderInTreeMigrationCPUSelectors(vmi, source, nil, selectors)).To(Succeed())
+		Expect(renderInTreeMigrationCPUSelectors(vmi, source, selectors)).To(Succeed())
 		Expect(selectors).To(Equal(map[string]string{
 			v1.SupportedHostModelMigrationCPU + "Broadwell": "true",
 			v1.CPUFeatureLabel + "ss":                       "true",
@@ -119,7 +118,7 @@ var _ = Describe("Migration CPU rendering", func() {
 	It("rejects a missing initial host model", func() {
 		vmi := libvmi.New(libvmi.WithCPUModel(v1.CPUModeHostModel))
 		source := MigrationContext{Migration: &v1.VirtualMachineInstanceMigration{}}
-		Expect(renderInTreeMigrationCPUSelectors(vmi, source, nil, map[string]string{})).
+		Expect(renderInTreeMigrationCPUSelectors(vmi, source, map[string]string{})).
 			To(MatchError(ContainSubstring("unable to locate host cpu model")))
 	})
 })
@@ -293,6 +292,24 @@ var _ = Describe("Template", func() {
 			Expect(pod).To(BeNil())
 			Expect(migration.Spec.AddedNodeSelector["placement"]).To(Equal("migration"))
 			Expect(migration.Spec.AddedNodeSelector[modelSelector]).To(Equal("false"))
+		})
+
+		It("uses the source CPU vendor only when target selectors do not specify one", func() {
+			config, kvStore, svc = configFactory(defaultArch)
+			vmi := api.NewMinimalVMI("migration-vendor-fallback")
+			vmi.Namespace = "default"
+			migration := &v1.VirtualMachineInstanceMigration{}
+			sourceVendor := v1.CPUModelVendorLabel + "AMD"
+			source := MigrationContext{
+				Migration: migration,
+				SourceNodeLabels: map[string]string{
+					sourceVendor: "true",
+				},
+			}
+
+			pod, err := svc.renderLaunchManifest(vmi, nil, "", launcherPodMigrationTarget, source)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(sourceVendor, "true"))
 		})
 
 		DescribeTable("ignores migration context for non-migration roles", func(role launcherPodRole) {

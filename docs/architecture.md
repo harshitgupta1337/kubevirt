@@ -110,7 +110,10 @@ image overrides. Configurators must not read external state. A configurator
 error prevents Pod creation. The controller does not change the returned Pod.
 Common selector options cover user placement, architecture, and CPU manager
 use. Stack selector options cover CPU models, features, machine types, and
-runtime capabilities. The renderer preserves the existing merge order.
+runtime capabilities. Core merges selectors in the existing order:
+migration-added selectors, common placement selectors, then stack selectors.
+For migration targets, core adds the source CPU vendor only if the merged
+selectors contain no CPU vendor key.
 
 The three launcher entry points share `renderLaunchManifest`. It resolves
 the hook sidecar count, calls the in-tree `renderStack` once, and passes

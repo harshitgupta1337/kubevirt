@@ -479,17 +479,22 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		requestedHookSidecarList = append(requestedHookSidecarList, sidecars...)
 	}
 
-	nodeSelector := t.renderPlacementSelectors(vmi, cpusFromDRA)
-	if role == launcherPodMigrationTarget && len(migration.Migration.Spec.AddedNodeSelector) != 0 {
-		added := maps.Clone(migration.Migration.Spec.AddedNodeSelector)
-		maps.Copy(added, nodeSelector)
-		nodeSelector = added
+	var nodeSelector map[string]string
+	if role == launcherPodMigrationTarget {
+		nodeSelector = maps.Clone(migration.Migration.Spec.AddedNodeSelector)
 	}
-	stack, err := t.renderStack(vmi, role, migration, nodeSelector, len(requestedHookSidecarList))
+	if nodeSelector == nil {
+		nodeSelector = make(map[string]string)
+	}
+	maps.Copy(nodeSelector, t.renderPlacementSelectors(vmi, cpusFromDRA))
+	stack, err := t.renderStack(vmi, role, migration, len(requestedHookSidecarList))
 	if err != nil {
 		return nil, err
 	}
 	maps.Copy(nodeSelector, stack.nodeSelector)
+	if role == launcherPodMigrationTarget {
+		applyMigrationCPUVendorSelector(nodeSelector, migration.SourceNodeLabels)
+	}
 
 	memoryOverhead := addCommonMemoryOverhead(vmi, stack.overhead, t.memoryOverheadCalculators...)
 	resourceRenderer, err := t.newResourceRenderer(vmi, memoryOverhead, cpusFromDRA, stack.devices)
@@ -783,6 +788,20 @@ func (t *TemplateService) renderPlacementSelectors(vmi *v1.VirtualMachineInstanc
 		vmi.Spec.Architecture,
 		t.commonNodeSelectorOptions(vmi, cpusFromDRA)...,
 	).Render()
+}
+
+func applyMigrationCPUVendorSelector(nodeSelector, sourceNodeLabels map[string]string) {
+	for key := range nodeSelector {
+		if strings.HasPrefix(key, v1.CPUModelVendorLabel) {
+			return
+		}
+	}
+	for key := range sourceNodeLabels {
+		if strings.HasPrefix(key, v1.CPUModelVendorLabel) {
+			nodeSelector[key] = "true"
+			return
+		}
+	}
 }
 
 func (t *TemplateService) commonNodeSelectorOptions(vmi *v1.VirtualMachineInstance, cpusFromDRA bool) []NodeSelectorRendererOption {

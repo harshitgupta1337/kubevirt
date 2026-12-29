@@ -35,7 +35,7 @@ type stackRenderResult struct {
 	terminationGracePeriodSeconds int64
 }
 
-func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launcherPodRole, migration MigrationContext, placementSelectors map[string]string, hookSidecarCount int) (stackRenderResult, error) {
+func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launcherPodRole, migration MigrationContext, hookSidecarCount int) (stackRenderResult, error) {
 	verbosity, err := t.resolveLauncherLogVerbosity(vmi)
 	if err != nil {
 		return stackRenderResult{}, err
@@ -47,7 +47,7 @@ func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launc
 	}
 	selectors.applyStackSelectors()
 	if role == launcherPodMigrationTarget {
-		if err := renderInTreeMigrationCPUSelectors(vmi, migration, placementSelectors, selectors.podNodeSelectors); err != nil {
+		if err := renderInTreeMigrationCPUSelectors(vmi, migration, selectors.podNodeSelectors); err != nil {
 			return stackRenderResult{}, err
 		}
 	}
@@ -70,7 +70,7 @@ func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launc
 	}, nil
 }
 
-func renderInTreeMigrationCPUSelectors(vmi *v1.VirtualMachineInstance, migration MigrationContext, placementSelectors, stackSelectors map[string]string) error {
+func renderInTreeMigrationCPUSelectors(vmi *v1.VirtualMachineInstance, migration MigrationContext, stackSelectors map[string]string) error {
 	if cpu := vmi.Spec.Domain.CPU; cpu != nil && cpu.Model == v1.CPUModeHostModel {
 		selectors := make(map[string]string)
 		if !migration.Migration.IsDecentralizedTarget() {
@@ -98,21 +98,6 @@ func renderInTreeMigrationCPUSelectors(vmi *v1.VirtualMachineInstance, migration
 			log.Log.Object(vmi).V(5).Infof("cpu model label selector (\"%s\") defined for migration target pod", modelSelector)
 		}
 		maps.Copy(stackSelectors, selectors)
-	}
-
-	// Use the source vendor only when no target selector already specifies one.
-	for _, selectors := range []map[string]string{placementSelectors, stackSelectors} {
-		for key := range selectors {
-			if strings.HasPrefix(key, v1.CPUModelVendorLabel) {
-				return nil
-			}
-		}
-	}
-	for key := range migration.SourceNodeLabels {
-		if strings.HasPrefix(key, v1.CPUModelVendorLabel) {
-			stackSelectors[key] = "true"
-			break
-		}
 	}
 	return nil
 }
