@@ -382,8 +382,7 @@ func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance
 		}
 		backendStoragePVCName = backendStoragePVC.Name
 	}
-	source.addedNodeSelector = migration.Spec.AddedNodeSelector
-	source.decentralizedTarget = migration.IsDecentralizedTarget()
+	source.Migration = migration
 	targetPod, err := t.renderLaunchManifest(vmi, reproducibleImageIDs, backendStoragePVCName, launcherPodMigrationTarget, source)
 	if err != nil {
 		return nil, err
@@ -493,8 +492,8 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		return nil, err
 	}
 	nodeSelector := t.renderPlacementSelectors(vmi, cpusFromDRA)
-	if role == launcherPodMigrationTarget && len(migration.addedNodeSelector) != 0 {
-		added := maps.Clone(migration.addedNodeSelector)
+	if role == launcherPodMigrationTarget && len(migration.Migration.Spec.AddedNodeSelector) != 0 {
+		added := maps.Clone(migration.Migration.Spec.AddedNodeSelector)
 		maps.Copy(added, nodeSelector)
 		nodeSelector = added
 	}

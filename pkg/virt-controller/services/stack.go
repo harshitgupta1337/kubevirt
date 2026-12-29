@@ -57,7 +57,7 @@ func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launc
 func renderInTreeMigrationCPUSelectors(vmi *v1.VirtualMachineInstance, migration MigrationContext, placementSelectors, stackSelectors map[string]string) error {
 	if cpu := vmi.Spec.Domain.CPU; cpu != nil && cpu.Model == v1.CPUModeHostModel {
 		selectors := make(map[string]string)
-		if !migration.decentralizedTarget {
+		if !migration.Migration.IsDecentralizedTarget() {
 			for key, value := range migration.SourcePodNodeSelectors {
 				if strings.Contains(key, v1.CPUFeatureLabel) || strings.Contains(key, v1.SupportedHostModelMigrationCPU) {
 					selectors[key] = value

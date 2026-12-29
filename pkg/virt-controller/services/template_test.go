@@ -77,6 +77,7 @@ var _ = Describe("Migration CPU rendering", func() {
 	It("keeps the established guest CPU requirements on later local migrations", func() {
 		vmi := libvmi.New(libvmi.WithCPUModel(v1.CPUModeHostModel))
 		source := MigrationContext{
+			Migration: &v1.VirtualMachineInstanceMigration{},
 			SourceNodeLabels: map[string]string{
 				v1.HostModelCPULabel + "new-host": "true",
 				v1.CPUModelVendorLabel + "Intel":  "true",
@@ -98,12 +99,14 @@ var _ = Describe("Migration CPU rendering", func() {
 	It("derives decentralized requirements from transferred source labels", func() {
 		vmi := libvmi.New(libvmi.WithCPUModel(v1.CPUModeHostModel))
 		source := MigrationContext{
+			Migration: &v1.VirtualMachineInstanceMigration{Spec: v1.VirtualMachineInstanceMigrationSpec{
+				Receive: &v1.VirtualMachineInstanceMigrationTarget{},
+			}},
 			SourceNodeLabels: map[string]string{
 				v1.HostModelCPULabel + "Broadwell":       "true",
 				v1.HostModelRequiredFeaturesLabel + "ss": "true",
 			},
 			SourcePodNodeSelectors: map[string]string{v1.SupportedHostModelMigrationCPU + "synthetic": "true"},
-			decentralizedTarget:    true,
 		}
 		selectors := map[string]string{}
 		Expect(renderInTreeMigrationCPUSelectors(vmi, source, nil, selectors)).To(Succeed())
@@ -115,7 +118,8 @@ var _ = Describe("Migration CPU rendering", func() {
 
 	It("rejects a missing initial host model", func() {
 		vmi := libvmi.New(libvmi.WithCPUModel(v1.CPUModeHostModel))
-		Expect(renderInTreeMigrationCPUSelectors(vmi, MigrationContext{}, nil, map[string]string{})).
+		source := MigrationContext{Migration: &v1.VirtualMachineInstanceMigration{}}
+		Expect(renderInTreeMigrationCPUSelectors(vmi, source, nil, map[string]string{})).
 			To(MatchError(ContainSubstring("unable to locate host cpu model")))
 	})
 })
@@ -296,8 +300,10 @@ var _ = Describe("Template", func() {
 			vmi := api.NewMinimalVMI("non-migration")
 			vmi.Spec.Domain.CPU = &v1.CPU{Model: v1.CPUModeHostModel}
 			source := MigrationContext{
-				SourceNodeLabels:  map[string]string{v1.CPUModelVendorLabel + "Intel": "true"},
-				addedNodeSelector: map[string]string{"migration-only": "true"},
+				Migration: &v1.VirtualMachineInstanceMigration{Spec: v1.VirtualMachineInstanceMigrationSpec{
+					AddedNodeSelector: map[string]string{"migration-only": "true"},
+				}},
+				SourceNodeLabels: map[string]string{v1.CPUModelVendorLabel + "Intel": "true"},
 			}
 			pod, err := svc.renderLaunchManifest(vmi, nil, "", role, source)
 			Expect(err).NotTo(HaveOccurred())
