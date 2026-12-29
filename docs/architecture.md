@@ -113,8 +113,10 @@ use. Stack selector options cover CPU models, features, machine types, and
 runtime capabilities. The renderer preserves the existing merge order.
 
 The three launcher entry points share `renderLaunchManifest`. It resolves
-the hook sidecar count and launcher settings, calls the in-tree `renderStack`
-once, and passes the relevant result fields to each renderer. The stack
+the hook sidecar count, calls the in-tree `renderStack` once, and passes
+the relevant result fields to each renderer. The stack resolves its own
+launcher log verbosity; core resolves verbosity separately for the serial
+console log container. The stack
 supplies the compute image, command (including the separate provisioning
 command), arguments, runtime environment, virtiofs sidecars, stack
 selectors, and the Pod termination grace period. The stack derives that

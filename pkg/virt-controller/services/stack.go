@@ -35,7 +35,12 @@ type stackRenderResult struct {
 	terminationGracePeriodSeconds int64
 }
 
-func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launcherPodRole, migration MigrationContext, placementSelectors map[string]string, hookSidecarCount int, verbosity uint) (stackRenderResult, error) {
+func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launcherPodRole, migration MigrationContext, placementSelectors map[string]string, hookSidecarCount int) (stackRenderResult, error) {
+	verbosity, err := t.resolveLauncherLogVerbosity(vmi)
+	if err != nil {
+		return stackRenderResult{}, err
+	}
+
 	selectors := NodeSelectorRenderer{podNodeSelectors: make(map[string]string)}
 	for _, option := range t.stackNodeSelectorOptions(vmi) {
 		option(&selectors)

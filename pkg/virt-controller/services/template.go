@@ -479,17 +479,13 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		requestedHookSidecarList = append(requestedHookSidecarList, sidecars...)
 	}
 
-	virtLauncherLogVerbosity, err := t.resolveLauncherLogVerbosity(vmi)
-	if err != nil {
-		return nil, err
-	}
 	nodeSelector := t.renderPlacementSelectors(vmi, cpusFromDRA)
 	if role == launcherPodMigrationTarget && len(migration.Migration.Spec.AddedNodeSelector) != 0 {
 		added := maps.Clone(migration.Migration.Spec.AddedNodeSelector)
 		maps.Copy(added, nodeSelector)
 		nodeSelector = added
 	}
-	stack, err := t.renderStack(vmi, role, migration, nodeSelector, len(requestedHookSidecarList), virtLauncherLogVerbosity)
+	stack, err := t.renderStack(vmi, role, migration, nodeSelector, len(requestedHookSidecarList))
 	if err != nil {
 		return nil, err
 	}
@@ -592,7 +588,11 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 
 	var initContainers []k8sv1.Container
 
-	sconsolelogContainer := generateSerialConsoleLogContainer(vmi, t.launcherImage, t.clusterConfig, virtLauncherLogVerbosity)
+	serialConsoleLogVerbosity, err := t.resolveLauncherLogVerbosity(vmi)
+	if err != nil {
+		return nil, err
+	}
+	sconsolelogContainer := generateSerialConsoleLogContainer(vmi, t.launcherImage, t.clusterConfig, serialConsoleLogVerbosity)
 	if sconsolelogContainer != nil {
 		initContainers = append(initContainers, *sconsolelogContainer)
 	}
