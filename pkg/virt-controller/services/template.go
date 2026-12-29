@@ -458,14 +458,6 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		userId = util.NonRootUID
 	}
 
-	// Pad the virt-launcher grace period.
-	// Ideally we want virt-handler to handle tearing down
-	// the vmi without virt-launcher's termination forcing
-	// the vmi down.
-	const gracePeriodPaddingSeconds int64 = 15
-	gracePeriodSeconds := gracePeriodInSeconds(vmi) + gracePeriodPaddingSeconds
-	gracePeriodKillAfter := gracePeriodSeconds + gracePeriodPaddingSeconds
-
 	imagePullSecrets := imgPullSecrets(vmi.Spec.Volumes...)
 	if vmitrait.HasKernelBootContainerImage(vmi) && vmi.Spec.Domain.Firmware.KernelBoot.Container.ImagePullSecret != "" {
 		imagePullSecrets = appendUniqueImagePullSecret(imagePullSecrets, k8sv1.LocalObjectReference{
@@ -497,7 +489,7 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		maps.Copy(added, nodeSelector)
 		nodeSelector = added
 	}
-	stack, err := t.renderStack(vmi, role, migration, nodeSelector, gracePeriodSeconds, len(requestedHookSidecarList), virtLauncherLogVerbosity)
+	stack, err := t.renderStack(vmi, role, migration, nodeSelector, len(requestedHookSidecarList), virtLauncherLogVerbosity)
 	if err != nil {
 		return nil, err
 	}
@@ -704,7 +696,7 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 			Hostname:                      hostName,
 			Subdomain:                     vmi.Spec.Subdomain,
 			SecurityContext:               computePodSecurityContext(vmi, podSeccompProfile),
-			TerminationGracePeriodSeconds: &gracePeriodKillAfter,
+			TerminationGracePeriodSeconds: &stack.terminationGracePeriodSeconds,
 			RestartPolicy:                 k8sv1.RestartPolicyNever,
 			Containers:                    containers,
 			InitContainers:                initContainers,

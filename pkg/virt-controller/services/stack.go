@@ -30,9 +30,12 @@ type stackRenderResult struct {
 	nodeSelector map[string]string
 	overhead     resource.Quantity
 	devices      []k8sv1.ResourceName
+	// terminationGracePeriodSeconds is the Pod grace period. It must exceed
+	// the launcher's own shutdown timeout.
+	terminationGracePeriodSeconds int64
 }
 
-func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launcherPodRole, migration MigrationContext, placementSelectors map[string]string, gracePeriodSeconds int64, hookSidecarCount int, verbosity uint) (stackRenderResult, error) {
+func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launcherPodRole, migration MigrationContext, placementSelectors map[string]string, hookSidecarCount int, verbosity uint) (stackRenderResult, error) {
 	selectors := NodeSelectorRenderer{podNodeSelectors: make(map[string]string)}
 	for _, option := range t.stackNodeSelectorOptions(vmi) {
 		option(&selectors)
@@ -44,13 +47,21 @@ func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launc
 		}
 	}
 
+	// Pad the virt-launcher grace period.
+	// Ideally we want virt-handler to handle tearing down
+	// the vmi without virt-launcher's termination forcing
+	// the vmi down.
+	const gracePeriodPaddingSeconds int64 = 15
+	launcherGracePeriodSeconds := gracePeriodInSeconds(vmi) + gracePeriodPaddingSeconds
+
 	return stackRenderResult{
-		compute:      t.renderInTreeCompute(vmi, role, gracePeriodSeconds, hookSidecarCount, verbosity),
-		sidecars:     generateVirtioFSContainers(vmi, t.launcherImage, t.clusterConfig),
-		volumes:      renderInTreeVolumeLayout(vmi),
-		nodeSelector: selectors.podNodeSelectors,
-		overhead:     calculateStackMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources),
-		devices:      t.inTreeStackDevices(),
+		compute:                       t.renderInTreeCompute(vmi, role, launcherGracePeriodSeconds, hookSidecarCount, verbosity),
+		sidecars:                      generateVirtioFSContainers(vmi, t.launcherImage, t.clusterConfig),
+		volumes:                       renderInTreeVolumeLayout(vmi),
+		nodeSelector:                  selectors.podNodeSelectors,
+		overhead:                      calculateStackMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources),
+		devices:                       t.inTreeStackDevices(),
+		terminationGracePeriodSeconds: launcherGracePeriodSeconds + gracePeriodPaddingSeconds,
 	}, nil
 }
 
