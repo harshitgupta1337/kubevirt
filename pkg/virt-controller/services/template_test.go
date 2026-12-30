@@ -180,6 +180,18 @@ var _ = Describe("Template", func() {
 			Expect(renderer.Limits()).NotTo(HaveKey(ConstructHypervisorResourceName(svc.launcherHypervisorResources)))
 		})
 
+		// Common calculators add to stack overhead without mutating the stack's quantity.
+		It("adds common overhead without changing stack overhead", func() {
+			stackOverhead := resource.MustParse("1.1")
+			first := &stubMemoryOverheadCalculator{overhead: resource.MustParse("2.2")}
+			second := &stubMemoryOverheadCalculator{overhead: resource.MustParse("3.3")}
+			total := addCommonMemoryOverhead(api.NewMinimalVMI("overhead"), stackOverhead, first, second)
+			Expect(total.Cmp(resource.MustParse("6.6"))).To(BeZero())
+			Expect(stackOverhead.Cmp(resource.MustParse("1.1"))).To(BeZero())
+			Expect(first.calculatedMemoryOverhead).To(BeTrue())
+			Expect(second.calculatedMemoryOverhead).To(BeTrue())
+		})
+
 		newMinimalWithContainerDisk := func(name string) *v1.VirtualMachineInstance {
 			vmi := api.NewMinimalVMI(name)
 			vmi.Annotations = map[string]string{v1.DeprecatedNonRootVMIAnnotation: ""}
@@ -6532,12 +6544,13 @@ func validateAndExtractQemuTimeoutArg(args []string) string {
 
 type stubMemoryOverheadCalculator struct {
 	calculatedMemoryOverhead bool
+	overhead                 resource.Quantity
 }
 
 func (smc *stubMemoryOverheadCalculator) Calculate(_ *v1.VirtualMachineInstance) resource.Quantity {
 	smc.calculatedMemoryOverhead = true
 
-	return resource.Quantity{}
+	return smc.overhead.DeepCopy()
 }
 
 type stubAnnotationsGenerator struct {
