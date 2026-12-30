@@ -362,7 +362,7 @@ func (t *TemplateService) RenderLaunchManifestNoVm(vmi *v1.VirtualMachineInstanc
 	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodTemporary, MigrationContext{})
 }
 
-func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance, migration *v1.VirtualMachineInstanceMigration, sourcePod *k8sv1.Pod, source MigrationContext) (*k8sv1.Pod, error) {
+func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance, migration *v1.VirtualMachineInstanceMigration, sourcePod *k8sv1.Pod, source MigrationContext, configurators ...PodConfigurator) (*k8sv1.Pod, error) {
 	if drautil.PodCPUsFromDRA(sourcePod) {
 		return nil, ErrCPUsFromDRANotMigratable
 	}
@@ -385,7 +385,14 @@ func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance
 		return nil, err
 	}
 
-	return targetPod, err
+	targetPod.Labels[v1.MigrationJobLabel] = string(migration.UID)
+	targetPod.Annotations[v1.MigrationJobNameAnnotation] = migration.Name
+	for _, configure := range configurators {
+		if err := configure(targetPod); err != nil {
+			return nil, err
+		}
+	}
+	return targetPod, nil
 }
 
 func (t *TemplateService) RenderLaunchManifest(vmi *v1.VirtualMachineInstance) (*k8sv1.Pod, error) {
@@ -471,6 +478,17 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 	stack, err := t.renderStack(vmi, role, migration, len(requestedHookSidecarList))
 	if err != nil {
 		return nil, err
+	}
+	nodeSelector := make(map[string]string)
+	if role == launcherPodMigrationTarget && migration.Migration != nil {
+		nodeSelector = maps.Clone(migration.Migration.Spec.AddedNodeSelector)
+		if nodeSelector == nil {
+			nodeSelector = make(map[string]string)
+		}
+	}
+	maps.Copy(nodeSelector, t.renderPlacementSelectors(vmi, cpusFromDRA, stack.nodeSelector))
+	if role == launcherPodMigrationTarget {
+		applyMigrationCPUVendorSelector(nodeSelector, migration.SourceNodeLabels)
 	}
 	memoryOverhead := addCommonMemoryOverhead(vmi, stack.overhead, t.memoryOverheadCalculators...)
 	resourceRenderer, err := t.newResourceRenderer(vmi, memoryOverhead, cpusFromDRA, stack.devices)
@@ -680,7 +698,7 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 			RestartPolicy:                 k8sv1.RestartPolicyNever,
 			Containers:                    containers,
 			InitContainers:                initContainers,
-			NodeSelector:                  t.renderPlacementSelectors(vmi, cpusFromDRA, stack.nodeSelector),
+			NodeSelector:                  nodeSelector,
 			Volumes:                       volumeRenderer.Volumes(),
 			ImagePullSecrets:              imagePullSecrets,
 			DNSConfig:                     vmi.Spec.DNSConfig,

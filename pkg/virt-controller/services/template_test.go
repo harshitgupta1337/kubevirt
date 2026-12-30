@@ -269,6 +269,64 @@ var _ = Describe("Template", func() {
 			Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(modelLabel, "true"))
 		})
 
+		// Migration selectors must override user additions in the same order as before, and configurator failures must prevent later preparation.
+		It("applies migration selectors and metadata before configurators", func() {
+			config, kvStore, svc = configFactory(defaultArch)
+			vmi := api.NewMinimalVMI("migration-preparation")
+			vmi.Namespace = "default"
+			vmi.Spec.NodeSelector = map[string]string{"placement": "vmi"}
+			vmi.Spec.Domain.CPU = &v1.CPU{Model: v1.CPUModeHostModel}
+			modelSelector := v1.SupportedHostModelMigrationCPU + "Broadwell"
+			targetVendor := v1.CPUModelVendorLabel + "Intel"
+			sourceVendor := v1.CPUModelVendorLabel + "AMD"
+			migration := &v1.VirtualMachineInstanceMigration{
+				ObjectMeta: metav1.ObjectMeta{Name: "migration", UID: "migration-uid"},
+				Spec: v1.VirtualMachineInstanceMigrationSpec{
+					AddedNodeSelector: map[string]string{
+						"placement": "migration", "extra": "true", modelSelector: "false", targetVendor: "true",
+					},
+				},
+			}
+			source := MigrationContext{SourceNodeLabels: map[string]string{
+				v1.HostModelCPULabel + "Broadwell": "true",
+				sourceVendor:                       "true",
+			}}
+			preparationErr := errors.New("preparation failed")
+			pod, err := svc.RenderMigrationManifest(vmi, migration, &k8sv1.Pod{}, source,
+				func(pod *k8sv1.Pod) error {
+					Expect(pod.Labels).To(HaveKeyWithValue(v1.MigrationJobLabel, "migration-uid"))
+					Expect(pod.Annotations).To(HaveKeyWithValue(v1.MigrationJobNameAnnotation, "migration"))
+					Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("placement", "vmi"))
+					Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("extra", "true"))
+					Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(modelSelector, "true"))
+					Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(targetVendor, "true"))
+					Expect(pod.Spec.NodeSelector).NotTo(HaveKey(sourceVendor))
+					return preparationErr
+				},
+				func(*k8sv1.Pod) error {
+					Fail("preparation must stop after an error")
+					return nil
+				},
+			)
+			Expect(err).To(MatchError(preparationErr))
+			Expect(pod).To(BeNil())
+			Expect(migration.Spec.AddedNodeSelector["placement"]).To(Equal("migration"))
+			Expect(migration.Spec.AddedNodeSelector[modelSelector]).To(Equal("false"))
+		})
+
+		// The source vendor is a fallback only when the target's merged selectors do not already choose one.
+		It("uses the source CPU vendor when the target selectors omit one", func() {
+			config, kvStore, svc = configFactory(defaultArch)
+			vmi := api.NewMinimalVMI("migration-vendor-fallback")
+			vmi.Namespace = "default"
+			sourceVendor := v1.CPUModelVendorLabel + "AMD"
+			pod, err := svc.RenderMigrationManifest(vmi, &v1.VirtualMachineInstanceMigration{}, &k8sv1.Pod{}, MigrationContext{
+				SourceNodeLabels: map[string]string{sourceVendor: "true"},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(sourceVendor, "true"))
+		})
+
 		newMinimalWithContainerDisk := func(name string) *v1.VirtualMachineInstance {
 			vmi := api.NewMinimalVMI(name)
 			vmi.Annotations = map[string]string{v1.DeprecatedNonRootVMIAnnotation: ""}
