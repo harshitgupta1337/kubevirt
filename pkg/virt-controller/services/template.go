@@ -359,11 +359,10 @@ func (t *TemplateService) RenderLaunchManifestNoVm(vmi *v1.VirtualMachineInstanc
 		}
 		backendStoragePVCName = backendStoragePVC.Name
 	}
-	memoryOverhead := CalculateMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources, t.memoryOverheadCalculators...)
-	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodTemporary, memoryOverhead)
+	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodTemporary, MigrationContext{})
 }
 
-func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance, migration *v1.VirtualMachineInstanceMigration, sourcePod *k8sv1.Pod) (*k8sv1.Pod, error) {
+func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance, migration *v1.VirtualMachineInstanceMigration, sourcePod *k8sv1.Pod, source MigrationContext, configurators ...PodConfigurator) (*k8sv1.Pod, error) {
 	if drautil.PodCPUsFromDRA(sourcePod) {
 		return nil, ErrCPUsFromDRANotMigratable
 	}
@@ -380,13 +379,20 @@ func (t *TemplateService) RenderMigrationManifest(vmi *v1.VirtualMachineInstance
 		}
 		backendStoragePVCName = backendStoragePVC.Name
 	}
-	memoryOverhead := CalculateMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources, t.memoryOverheadCalculators...)
-	targetPod, err := t.renderLaunchManifest(vmi, reproducibleImageIDs, backendStoragePVCName, launcherPodMigrationTarget, memoryOverhead)
+	source.Migration = migration
+	targetPod, err := t.renderLaunchManifest(vmi, reproducibleImageIDs, backendStoragePVCName, launcherPodMigrationTarget, source)
 	if err != nil {
 		return nil, err
 	}
 
-	return targetPod, err
+	targetPod.Labels[v1.MigrationJobLabel] = string(migration.UID)
+	targetPod.Annotations[v1.MigrationJobNameAnnotation] = migration.Name
+	for _, configure := range configurators {
+		if err := configure(targetPod); err != nil {
+			return nil, err
+		}
+	}
+	return targetPod, nil
 }
 
 func (t *TemplateService) RenderLaunchManifest(vmi *v1.VirtualMachineInstance) (*k8sv1.Pod, error) {
@@ -398,8 +404,7 @@ func (t *TemplateService) RenderLaunchManifest(vmi *v1.VirtualMachineInstance) (
 		}
 		backendStoragePVCName = backendStoragePVC.Name
 	}
-	memoryOverhead := CalculateMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources, t.memoryOverheadCalculators...)
-	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodVM, memoryOverhead)
+	return t.renderLaunchManifest(vmi, nil, backendStoragePVCName, launcherPodVM, MigrationContext{})
 }
 
 func generateQemuTimeoutWithJitter(qemuTimeoutBaseSeconds int) string {
@@ -429,7 +434,7 @@ func computePodSecurityContext(vmi *v1.VirtualMachineInstance, seccomp *k8sv1.Se
 	return psc
 }
 
-func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, imageIDs map[string]string, backendStoragePVCName string, role launcherPodRole, memoryOverhead resource.Quantity) (*k8sv1.Pod, error) {
+func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, imageIDs map[string]string, backendStoragePVCName string, role launcherPodRole, migration MigrationContext) (*k8sv1.Pod, error) {
 	precond.MustNotBeNil(vmi)
 	domain := precond.MustNotBeEmpty(vmi.GetObjectMeta().GetName())
 	namespace := precond.MustNotBeEmpty(vmi.GetObjectMeta().GetNamespace())
@@ -449,14 +454,6 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		userId = util.NonRootUID
 	}
 
-	// Pad the virt-launcher grace period.
-	// Ideally we want virt-handler to handle tearing down
-	// the vmi without virt-launcher's termination forcing
-	// the vmi down.
-	const gracePeriodPaddingSeconds int64 = 15
-	gracePeriodSeconds := gracePeriodInSeconds(vmi) + gracePeriodPaddingSeconds
-	gracePeriodKillAfter := gracePeriodSeconds + gracePeriodPaddingSeconds
-
 	imagePullSecrets := imgPullSecrets(vmi.Spec.Volumes...)
 	if vmitrait.HasKernelBootContainerImage(vmi) && vmi.Spec.Domain.Firmware.KernelBoot.Container.ImagePullSecret != "" {
 		imagePullSecrets = appendUniqueImagePullSecret(imagePullSecrets, k8sv1.LocalObjectReference{
@@ -469,14 +466,6 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		})
 	}
 
-	resourceRenderer, err := t.newResourceRenderer(vmi, memoryOverhead, cpusFromDRA)
-	if err != nil {
-		return nil, err
-	}
-	resources := resourceRenderer.ResourceRequirements()
-
-	ovmfPath := t.clusterConfig.GetOVMFPath(vmi.Spec.Architecture)
-
 	var requestedHookSidecarList hooks.HookSidecarList
 	for _, sidecarCreator := range t.sidecarCreators {
 		sidecars, err := sidecarCreator(vmi, t.clusterConfig.GetConfig())
@@ -486,101 +475,34 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		requestedHookSidecarList = append(requestedHookSidecarList, sidecars...)
 	}
 
-	var command []string
-	var args []string
-	if role == launcherPodTemporary {
-		logger := log.DefaultLogger()
-		logger.Infof("RUNNING doppleganger pod for %s", vmi.Name)
-		command = []string{"/bin/bash"}
-		args = []string{"-c", "echo", "bound PVCs"}
-	} else {
-		command = []string{"/usr/bin/virt-launcher-monitor"}
-		args = []string{
-			"--qemu-timeout", generateQemuTimeoutWithJitter(t.launcherQemuTimeout),
-			"--name", domain,
-			"--uid", string(vmi.UID),
-			"--namespace", namespace,
-			"--kubevirt-share-dir", t.virtShareDir,
-			"--ephemeral-disk-dir", t.ephemeralDiskDir,
-			"--container-disk-dir", t.containerDiskDir,
-			"--grace-period-seconds", strconv.Itoa(int(gracePeriodSeconds)),
-			"--hook-sidecars", strconv.Itoa(len(requestedHookSidecarList)),
-			"--ovmf-path", ovmfPath,
-			"--disk-memory-limit", strconv.Itoa(int(t.clusterConfig.GetDiskVerification().MemoryLimit.Value())),
-			"--hypervisor", t.clusterConfig.GetHypervisor().Name,
-		}
-		if nonRoot {
-			args = append(args, "--run-as-nonroot")
-		}
-		if t.clusterConfig.IsFeatureGateEnabled(featuregate.ImageVolume) {
-			args = append(args, "--image-volume")
-		}
-		if t.clusterConfig.IsFeatureGateEnabled(featuregate.MDevVGPULiveMigration) {
-			args = append(args, "--vgpu-dedicated-hook")
-		}
-		if t.clusterConfig.IsFeatureGateEnabled(featuregate.VMStatsCollector) {
-			args = append(args, "--vm-stats-collector")
-		}
-		if t.clusterConfig.IsFeatureGateEnabled(featuregate.FirmwareAutoSelection) {
-			args = append(args, "--firmware-auto-selection")
-		}
-		if t.clusterConfig.IsFeatureGateEnabled(featuregate.ARM64SecureBoot) {
-			args = append(args, "--arm64-secure-boot")
-		}
-		if customDebugFilters, exists := vmi.Annotations[v1.CustomLibvirtLogFiltersAnnotation]; exists {
-			log.Log.Object(vmi).Infof("Applying custom debug filters for vmi %s: %s", vmi.Name, customDebugFilters)
-			args = append(args, "--libvirt-log-filters", customDebugFilters)
+	stack, err := t.renderStack(vmi, role, migration, len(requestedHookSidecarList))
+	if err != nil {
+		return nil, err
+	}
+	nodeSelector := make(map[string]string)
+	if role == launcherPodMigrationTarget && migration.Migration != nil {
+		nodeSelector = maps.Clone(migration.Migration.Spec.AddedNodeSelector)
+		if nodeSelector == nil {
+			nodeSelector = make(map[string]string)
 		}
 	}
-
-	if t.clusterConfig.AllowEmulation() {
-		args = append(args, "--allow-emulation")
+	maps.Copy(nodeSelector, t.renderPlacementSelectors(vmi, cpusFromDRA, stack.nodeSelector))
+	if role == launcherPodMigrationTarget {
+		applyMigrationCPUVendorSelector(nodeSelector, migration.SourceNodeLabels)
 	}
-
-	if t.useSoftwareEmulation(vmi) {
-		command = append(command, "--allow-cross-arch-emulation")
+	memoryOverhead := addCommonMemoryOverhead(vmi, stack.overhead, t.memoryOverheadCalculators...)
+	resourceRenderer, err := t.newResourceRenderer(vmi, memoryOverhead, cpusFromDRA, stack.devices)
+	if err != nil {
+		return nil, err
 	}
+	resources := resourceRenderer.ResourceRequirements()
 
-	if checkForKeepLauncherAfterFailure(vmi) {
-		args = append(args, "--keep-after-failure")
-	}
-
-	_, ok := vmi.Annotations[v1.FuncTestLauncherFailFastAnnotation]
-	if ok {
-		args = append(args, "--simulate-crash")
-	}
-
-	volumeRenderer, err := t.newVolumeRenderer(vmi, imageIDs, namespace, requestedHookSidecarList, backendStoragePVCName)
+	volumeRenderer, err := t.newVolumeRenderer(vmi, imageIDs, namespace, requestedHookSidecarList, backendStoragePVCName, stack.volumes)
 	if err != nil {
 		return nil, err
 	}
 
-	compute := t.newContainerSpecRenderer(vmi, volumeRenderer, resources, userId, WithCommand(command), WithArgs(args)).Render()
-
-	virtLauncherLogVerbosity := t.clusterConfig.GetVirtLauncherVerbosity()
-
-	if verbosity, isSet := vmi.Labels[logVerbosity]; isSet || virtLauncherLogVerbosity != virtconfig.DefaultVirtLauncherLogVerbosity {
-		// Override the cluster wide verbosity level if a specific value has been provided for this VMI
-		verbosityStr := fmt.Sprint(virtLauncherLogVerbosity)
-		if isSet {
-			verbosityStr = verbosity
-
-			verbosityInt, err := strconv.Atoi(verbosity)
-			if err != nil {
-				return nil, fmt.Errorf("verbosity %s cannot cast to int: %v", verbosity, err)
-			}
-
-			virtLauncherLogVerbosity = uint(verbosityInt)
-		}
-		compute.Env = append(compute.Env, k8sv1.EnvVar{Name: util.ENV_VAR_VIRT_LAUNCHER_LOG_VERBOSITY, Value: verbosityStr})
-	}
-
-	if labelValue, ok := vmi.Labels[debugLogs]; (ok && strings.EqualFold(labelValue, "true")) || virtLauncherLogVerbosity > util.EXT_LOG_VERBOSITY_THRESHOLD {
-		compute.Env = append(compute.Env, k8sv1.EnvVar{Name: util.ENV_VAR_LIBVIRT_DEBUG_LOGS, Value: "1"})
-	}
-	if labelValue, ok := vmi.Labels[virtiofsDebugLogs]; (ok && strings.EqualFold(labelValue, "true")) || virtLauncherLogVerbosity > util.EXT_LOG_VERBOSITY_THRESHOLD {
-		compute.Env = append(compute.Env, k8sv1.EnvVar{Name: envVarVirtiofsDebugLogs, Value: "1"})
-	}
+	compute := t.newContainerSpecRenderer(vmi, stack.compute, volumeRenderer, resources, userId).Render()
 
 	compute.Env = append(compute.Env, k8sv1.EnvVar{
 		Name: envVarPodName,
@@ -605,10 +527,7 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		}
 	}
 
-	virtiofsContainers := generateVirtioFSContainers(vmi, t.launcherImage, t.clusterConfig)
-	if virtiofsContainers != nil {
-		containers = append(containers, virtiofsContainers...)
-	}
+	containers = append(containers, stack.sidecars...)
 
 	var sidecarVolumes []k8sv1.Volume
 	for i, requestedHookSidecar := range requestedHookSidecarList {
@@ -669,7 +588,11 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 
 	var initContainers []k8sv1.Container
 
-	sconsolelogContainer := generateSerialConsoleLogContainer(vmi, t.launcherImage, t.clusterConfig, virtLauncherLogVerbosity)
+	serialConsoleLogVerbosity, err := t.resolveLauncherLogVerbosity(vmi)
+	if err != nil {
+		return nil, err
+	}
+	sconsolelogContainer := generateSerialConsoleLogContainer(vmi, t.launcherImage, t.clusterConfig, serialConsoleLogVerbosity)
 	if sconsolelogContainer != nil {
 		initContainers = append(initContainers, *sconsolelogContainer)
 	}
@@ -771,11 +694,11 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 			Hostname:                      hostName,
 			Subdomain:                     vmi.Spec.Subdomain,
 			SecurityContext:               computePodSecurityContext(vmi, podSeccompProfile),
-			TerminationGracePeriodSeconds: &gracePeriodKillAfter,
+			TerminationGracePeriodSeconds: &stack.terminationGracePeriodSeconds,
 			RestartPolicy:                 k8sv1.RestartPolicyNever,
 			Containers:                    containers,
 			InitContainers:                initContainers,
-			NodeSelector:                  t.newNodeSelectorRenderer(vmi, cpusFromDRA).Render(),
+			NodeSelector:                  nodeSelector,
 			Volumes:                       volumeRenderer.Volumes(),
 			ImagePullSecrets:              imagePullSecrets,
 			DNSConfig:                     vmi.Spec.DNSConfig,
@@ -840,11 +763,34 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 	return &pod, nil
 }
 
+func (t *TemplateService) renderPlacementSelectors(vmi *v1.VirtualMachineInstance, cpusFromDRA bool, stackSelector map[string]string) map[string]string {
+	selectors := t.newNodeSelectorRenderer(vmi, cpusFromDRA).Render()
+	maps.Copy(selectors, stackSelector)
+	return selectors
+}
+
 func (t *TemplateService) newNodeSelectorRenderer(vmi *v1.VirtualMachineInstance, cpusFromDRA bool) *NodeSelectorRenderer {
+	return NewNodeSelectorRenderer(
+		vmi.Spec.NodeSelector,
+		t.clusterConfig.GetNodeSelectors(),
+		vmi.Spec.Architecture,
+		t.commonNodeSelectorOptions(vmi, cpusFromDRA)...,
+	)
+}
+
+func (t *TemplateService) commonNodeSelectorOptions(vmi *v1.VirtualMachineInstance, cpusFromDRA bool) []NodeSelectorRendererOption {
 	var opts []NodeSelectorRendererOption
 	if vmi.IsCPUDedicated() && !cpusFromDRA {
 		opts = append(opts, WithDedicatedCPU())
 	}
+	if t.allowCrossArchEmulation(vmi) && vmi.Spec.Architecture != "" {
+		opts = append(opts, WithoutNativeArchSelector())
+	}
+	return opts
+}
+
+func (t *TemplateService) stackNodeSelectorOptions(vmi *v1.VirtualMachineInstance) []NodeSelectorRendererOption {
+	var opts []NodeSelectorRendererOption
 	if t.clusterConfig.IsFeatureGateEnabled(featuregate.HypervStrictCheckGate) {
 		opts = append(opts, WithHyperv(vmi.Spec.Domain.Features))
 	}
@@ -899,16 +845,7 @@ func (t *TemplateService) newNodeSelectorRenderer(vmi *v1.VirtualMachineInstance
 		opts = append(opts, WithTDXSelector())
 	}
 
-	if t.allowCrossArchEmulation(vmi) && vmi.Spec.Architecture != "" {
-		opts = append(opts, WithoutNativeArchSelector())
-	}
-
-	return NewNodeSelectorRenderer(
-		vmi.Spec.NodeSelector,
-		t.clusterConfig.GetNodeSelectors(),
-		vmi.Spec.Architecture,
-		opts...,
-	)
+	return opts
 }
 
 func initContainerVolumeMount() k8sv1.VolumeMount {
@@ -970,7 +907,7 @@ func newSidecarContainerRenderer(sidecarName string, vmiSpec *v1.VirtualMachineI
 		sidecarOpts...)
 }
 
-func (t *TemplateService) newContainerSpecRenderer(vmi *v1.VirtualMachineInstance, volumeRenderer *VolumeRenderer, resources k8sv1.ResourceRequirements, userId int64, extraOpts ...Option) *ContainerSpecRenderer {
+func (t *TemplateService) newContainerSpecRenderer(vmi *v1.VirtualMachineInstance, stackCompute k8sv1.Container, volumeRenderer *VolumeRenderer, resources k8sv1.ResourceRequirements, userId int64) *ContainerSpecRenderer {
 	computeContainerOpts := []Option{
 		WithVolumeDevices(volumeRenderer.VolumeDevices()...),
 		WithVolumeMounts(volumeRenderer.Mounts()...),
@@ -978,6 +915,9 @@ func (t *TemplateService) newContainerSpecRenderer(vmi *v1.VirtualMachineInstanc
 		WithResourceRequirements(resources),
 		WithPorts(vmi),
 		WithCapabilities(vmi),
+		WithCommand(stackCompute.Command),
+		WithArgs(stackCompute.Args),
+		WithExtraEnvVars(stackCompute.Env),
 	}
 	if vmitrait.IsNonRoot(vmi) {
 		computeContainerOpts = append(computeContainerOpts, WithNonRoot(userId))
@@ -992,15 +932,13 @@ func (t *TemplateService) newContainerSpecRenderer(vmi *v1.VirtualMachineInstanc
 		computeContainerOpts = append(computeContainerOpts, WithLivelinessProbe(vmi))
 	}
 
-	computeContainerOpts = append(computeContainerOpts, extraOpts...)
-
 	const computeContainerName = "compute"
 	containerRenderer := NewContainerSpecRenderer(
-		computeContainerName, t.launcherImage, t.clusterConfig.GetImagePullPolicy(), computeContainerOpts...)
+		computeContainerName, stackCompute.Image, t.clusterConfig.GetImagePullPolicy(), computeContainerOpts...)
 	return containerRenderer
 }
 
-func (t *TemplateService) newVolumeRenderer(vmi *v1.VirtualMachineInstance, imageIDs map[string]string, namespace string, requestedHookSidecarList hooks.HookSidecarList, backendStoragePVCName string) (*VolumeRenderer, error) {
+func (t *TemplateService) newVolumeRenderer(vmi *v1.VirtualMachineInstance, imageIDs map[string]string, namespace string, requestedHookSidecarList hooks.HookSidecarList, backendStoragePVCName string, stackLayout stackVolumeLayout) (*VolumeRenderer, error) {
 	imageVolumeFeatureGateEnabled := t.clusterConfig.IsFeatureGateEnabled(featuregate.ImageVolume)
 	volumeOpts := []VolumeRendererOption{
 		withVMIConfigVolumes(vmi.Spec.Domain.Devices.Disks, vmi.Spec.Volumes),
@@ -1036,9 +974,7 @@ func (t *TemplateService) newVolumeRenderer(vmi *v1.VirtualMachineInstance, imag
 		volumeOpts = append(volumeOpts, withNetworkDeviceInfoMapAnnotation())
 	}
 
-	if vmitrait.IsVMIVirtiofsEnabled(vmi) {
-		volumeOpts = append(volumeOpts, withVirioFS())
-	}
+	volumeOpts = append(volumeOpts, withStackLayout(stackLayout))
 
 	volumeRenderer, err := NewVolumeRenderer(
 		imageVolumeFeatureGateEnabled,
@@ -1055,12 +991,11 @@ func (t *TemplateService) newVolumeRenderer(vmi *v1.VirtualMachineInstance, imag
 	return volumeRenderer, nil
 }
 
-func (t *TemplateService) newResourceRenderer(vmi *v1.VirtualMachineInstance, memoryOverhead resource.Quantity, cpusFromDRA bool) (*ResourceRenderer, error) {
+func (t *TemplateService) newResourceRenderer(vmi *v1.VirtualMachineInstance, memoryOverhead resource.Quantity, cpusFromDRA bool, stackDevices []k8sv1.ResourceName) (*ResourceRenderer, error) {
 	vmiResources := vmi.Spec.Domain.Resources
-	hypervisorResource := ConstructHypervisorResourceName(t.launcherHypervisorResources)
 	baseOptions := []ResourceRendererOption{
 		WithEphemeralStorageRequest(),
-		WithVirtualizationResources(getRequiredResources(vmi, hypervisorResource, t.clusterConfig.AllowEmulation())),
+		WithVirtualizationResources(getRequiredResources(vmi, stackDevices, t.clusterConfig.AllowEmulation())),
 	}
 
 	if err := validatePermittedHostDevices(&vmi.Spec, t.clusterConfig); err != nil {
@@ -1699,14 +1634,22 @@ func (t *TemplateService) VMIResourcePredicates(vmi *v1.VirtualMachineInstance, 
 // TODO: Make this function private (calculateMemoryOverhead) once VmiMemoryOverheadReport feature gate is GA
 // and we are sure that all VMIs include the MemoryOverhead status field
 func CalculateMemoryOverhead(clusterConfig clusterConfigProvider, vmi *v1.VirtualMachineInstance, launcherHypervisorResources hypervisor.LauncherHypervisorResources, calculators ...memoryOverheadCalculator) resource.Quantity {
+	stackOverhead := calculateStackMemoryOverhead(clusterConfig, vmi, launcherHypervisorResources)
+	return addCommonMemoryOverhead(vmi, stackOverhead, calculators...)
+}
+
+func calculateStackMemoryOverhead(clusterConfig clusterConfigProvider, vmi *v1.VirtualMachineInstance, launcherHypervisorResources hypervisor.LauncherHypervisorResources) resource.Quantity {
 	// Set default with vmi Architecture. compatible with multi-architecture hybrid environments
 	vmiCPUArch := vmi.Spec.Architecture
 	if vmiCPUArch == "" {
 		vmiCPUArch = clusterConfig.GetClusterCPUArch()
 	}
 
-	memoryOverhead := launcherHypervisorResources.GetMemoryOverhead(vmi, vmiCPUArch, clusterConfig.GetConfig().AdditionalGuestMemoryOverheadRatio)
+	return launcherHypervisorResources.GetMemoryOverhead(vmi, vmiCPUArch, clusterConfig.GetConfig().AdditionalGuestMemoryOverheadRatio)
+}
 
+func addCommonMemoryOverhead(vmi *v1.VirtualMachineInstance, stackOverhead resource.Quantity, calculators ...memoryOverheadCalculator) resource.Quantity {
+	memoryOverhead := stackOverhead.DeepCopy()
 	for _, calc := range calculators {
 		memoryOverhead.Add(calc.Calculate(vmi))
 	}

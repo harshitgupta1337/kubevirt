@@ -55,6 +55,11 @@ func (nsr *NodeSelectorRenderer) Render() map[string]string {
 	if nsr.hasDedicatedCPU {
 		nsr.enableSelectorLabel(v1.CPUManager)
 	}
+	nsr.applyStackSelectors()
+	return nsr.podNodeSelectors
+}
+
+func (nsr *NodeSelectorRenderer) applyStackSelectors() {
 	if nsr.hyperv {
 		maps.Copy(nsr.podNodeSelectors, hypervNodeSelectors(nsr.vmiFeatures))
 	}
@@ -91,8 +96,6 @@ func (nsr *NodeSelectorRenderer) Render() map[string]string {
 	if nsr.tdxEnabled {
 		nsr.enableSelectorLabel(v1.TDXLabel)
 	}
-
-	return nsr.podNodeSelectors
 }
 
 func (nsr *NodeSelectorRenderer) enableSelectorLabel(label string) {

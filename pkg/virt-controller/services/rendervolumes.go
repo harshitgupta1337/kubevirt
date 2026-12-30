@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	backendstorage "kubevirt.io/kubevirt/pkg/storage/backend-storage"
-	"kubevirt.io/kubevirt/pkg/tpm"
 
 	k8sv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -18,11 +17,9 @@ import (
 	"kubevirt.io/kubevirt/pkg/config"
 	"kubevirt.io/kubevirt/pkg/hooks"
 	"kubevirt.io/kubevirt/pkg/network/downwardapi"
-	"kubevirt.io/kubevirt/pkg/storage/cbt"
 	containerdisk "kubevirt.io/kubevirt/pkg/storage/container-disk"
 	hostdisk "kubevirt.io/kubevirt/pkg/storage/host-disk"
 	"kubevirt.io/kubevirt/pkg/storage/types"
-	"kubevirt.io/kubevirt/pkg/storage/virtiofs"
 	"kubevirt.io/kubevirt/pkg/storage/volumepath"
 	"kubevirt.io/kubevirt/pkg/util"
 	"kubevirt.io/kubevirt/pkg/vmitrait"
@@ -65,7 +62,6 @@ func (vr *VolumeRenderer) Mounts() []k8sv1.VolumeMount {
 		mountPath("private", util.VirtPrivateDir),
 		mountPath("public", util.VirtShareDir),
 		mountPath("ephemeral-disks", vr.ephemeralDiskDir),
-		mountPath("libvirt-runtime", "/var/run/libvirt"),
 		mountPath("sockets", filepath.Join(vr.virtShareDir, "sockets")),
 	}
 	if !vr.useImageVolumes {
@@ -80,13 +76,20 @@ func (vr *VolumeRenderer) Volumes() []k8sv1.Volume {
 		emptyDirVolume("public"),
 		emptyDirVolume("sockets"),
 		emptyDirVolume(virtBinDir),
-		emptyDirVolume("libvirt-runtime"),
 		emptyDirVolume("ephemeral-disks"),
 	}
 	if !vr.useImageVolumes {
 		volumes = append(volumes, emptyDirVolume(containerDisks))
 	}
 	return append(volumes, vr.podVolumes...)
+}
+
+func withStackLayout(layout stackVolumeLayout) VolumeRendererOption {
+	return func(renderer *VolumeRenderer) error {
+		renderer.podVolumes = append(renderer.podVolumes, layout.volumes...)
+		renderer.podVolumeMounts = append(renderer.podVolumeMounts, layout.mounts...)
+		return nil
+	}
 }
 
 func (vr *VolumeRenderer) VolumeDevices() []k8sv1.VolumeDevice {
@@ -363,15 +366,16 @@ func withAccessCredentials(accessCredentials []v1.AccessCredential) VolumeRender
 	}
 }
 
+const backendStorageVolumeName = "vm-state"
+
 func withBackendStorage(vmi *v1.VirtualMachineInstance, backendStoragePVCName string) VolumeRendererOption {
 	return func(renderer *VolumeRenderer) error {
 		if !backendstorage.IsBackendStorageNeeded(vmi) {
 			return nil
 		}
 
-		volumeName := "vm-state"
 		renderer.podVolumes = append(renderer.podVolumes, k8sv1.Volume{
-			Name: volumeName,
+			Name: backendStorageVolumeName,
 			PersistentVolumeClaim: &k8sv1.PersistentVolumeClaimVolumeSource{
 				ClaimName: backendStoragePVCName,
 				ReadOnly:  false,
@@ -379,87 +383,11 @@ func withBackendStorage(vmi *v1.VirtualMachineInstance, backendStoragePVCName st
 		})
 
 		renderer.podVolumeMounts = append(renderer.podVolumeMounts, k8sv1.VolumeMount{
-			Name:      volumeName,
+			Name:      backendStorageVolumeName,
 			ReadOnly:  false,
 			MountPath: "/run/kubevirt-private/backend-storage-meta",
 			SubPath:   "meta",
 		})
-
-		if vmitrait.IsNonRoot(vmi) {
-			// For non-root VMIs, the TPM state lives under /var/run/kubevirt-private/libvirt/qemu/swtpm
-			// To persist it, we need the persistent PVC to be mounted under that location.
-			// /var/run/kubevirt-private is an emptyDir, and k8s would automatically create the right sub-directories under it.
-			// However, the sub-directories would get created as root:<fsGroup>, with a mode like 0755 (drwxr-xr-x), preventing write access to them.
-			// Depending on the storage class used, the SELinux label of the sub-directories can also be problematic (like nfs_t for nfs-csi).
-			// Creating emptydirs for each intermediate directory (+ setting fsGroup to 107) solves both issues.
-			// The only viable alternative would be to use an init container to `mkdir -p /var/run/kubevirt-private/libvirt/qemu/swtpm`,
-			//   but init containers are expensive, and emptyDirs were deemed to be the least undesirable approach.
-			renderer.podVolumes = append(renderer.podVolumes,
-				emptyDirVolume("private-libvirt"),
-				emptyDirVolume("private-libvirt-qemu"))
-			renderer.podVolumeMounts = append(renderer.podVolumeMounts, k8sv1.VolumeMount{
-				Name:      "private-libvirt",
-				MountPath: filepath.Join(util.VirtPrivateDir, "libvirt"),
-			}, k8sv1.VolumeMount{
-				Name:      "private-libvirt-qemu",
-				MountPath: filepath.Join(util.VirtPrivateDir, "libvirt", "qemu"),
-			})
-		}
-
-		if util.HasDeclarativeVMState(vmi) {
-			// Declarative virtualMachineState mounts the whole PVC, no SubPath.
-			renderer.podVolumeMounts = append(renderer.podVolumeMounts, k8sv1.VolumeMount{
-				Name:      volumeName,
-				ReadOnly:  false,
-				MountPath: util.VMStatePVCMountPath,
-			})
-
-			return nil
-		}
-
-		if tpm.HasPersistentDevice(&vmi.Spec) {
-			renderer.podVolumeMounts = append(renderer.podVolumeMounts, k8sv1.VolumeMount{
-				Name:      volumeName,
-				ReadOnly:  false,
-				MountPath: util.PathForSwtpm(vmi),
-				SubPath:   "swtpm",
-			}, k8sv1.VolumeMount{
-				Name:      volumeName,
-				ReadOnly:  false,
-				MountPath: util.PathForSwtpmLocalca(vmi),
-				SubPath:   "swtpm-localca",
-			})
-		}
-
-		if backendstorage.HasPersistentEFI(&vmi.Spec) {
-			renderer.podVolumeMounts = append(renderer.podVolumeMounts, k8sv1.VolumeMount{
-				Name:      volumeName,
-				ReadOnly:  false,
-				MountPath: util.PathForNVram(vmi),
-				SubPath:   "nvram",
-			})
-		}
-
-		// Always mount the CBT subpath when backend storage is present so
-		// orphaned overlays can be cleaned up after CBT is disabled while the
-		// PVC is retained for other features (TPM/EFI), and after eligible
-		// disks are removed from the VM.
-		renderer.podVolumeMounts = append(renderer.podVolumeMounts, k8sv1.VolumeMount{
-			Name:      volumeName,
-			ReadOnly:  false,
-			MountPath: cbt.PathForCBT(vmi),
-			SubPath:   cbt.CBTDirName,
-		})
-
-		if cbt.HasCBTStateEnabled(vmi.Status.ChangedBlockTracking) {
-			renderer.podVolumeMounts = append(renderer.podVolumeMounts, k8sv1.VolumeMount{
-				Name:      volumeName,
-				ReadOnly:  false,
-				MountPath: cbt.PathForBackupNBD(vmi),
-				SubPath:   cbt.BackupNBDSubPath,
-			})
-		}
-
 		return nil
 	}
 }
@@ -509,14 +437,6 @@ func withPluginSocketVolume() VolumeRendererOption {
 	}
 }
 
-func withVirioFS() VolumeRendererOption {
-	return func(renderer *VolumeRenderer) error {
-		renderer.podVolumeMounts = append(renderer.podVolumeMounts, mountPath(virtiofs.VirtioFSContainers, virtiofs.VirtioFSContainersMountBaseDir))
-		renderer.podVolumes = append(renderer.podVolumes, emptyDirVolume(virtiofs.VirtioFSContainers))
-		return nil
-	}
-}
-
 func withHugepages() VolumeRendererOption {
 	return func(renderer *VolumeRenderer) error {
 		hugepagesBasePath := "/dev/hugepages"
@@ -530,17 +450,6 @@ func withHugepages() VolumeRendererOption {
 		renderer.podVolumeMounts = append(renderer.podVolumeMounts, k8sv1.VolumeMount{
 			Name:      "hugepages",
 			MountPath: hugepagesBasePath,
-		})
-
-		renderer.podVolumes = append(renderer.podVolumes, k8sv1.Volume{
-			Name: "hugetblfs-dir",
-			EmptyDir: &k8sv1.EmptyDirVolumeSource{
-				Medium: k8sv1.StorageMediumHugePages,
-			},
-		})
-		renderer.podVolumeMounts = append(renderer.podVolumeMounts, k8sv1.VolumeMount{
-			Name:      "hugetblfs-dir",
-			MountPath: filepath.Join(hugepagesBasePath, "libvirt/qemu"),
 		})
 		return nil
 	}
