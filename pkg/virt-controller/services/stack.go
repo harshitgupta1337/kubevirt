@@ -2,6 +2,7 @@ package services
 
 import (
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -11,6 +12,10 @@ import (
 	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/log"
 
+	backendstorage "kubevirt.io/kubevirt/pkg/storage/backend-storage"
+	"kubevirt.io/kubevirt/pkg/storage/cbt"
+	"kubevirt.io/kubevirt/pkg/storage/virtiofs"
+	"kubevirt.io/kubevirt/pkg/tpm"
 	"kubevirt.io/kubevirt/pkg/util"
 	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
 	"kubevirt.io/kubevirt/pkg/virt-config/featuregate"
@@ -22,7 +27,13 @@ type stackRenderResult struct {
 	devices                       []k8sv1.ResourceName
 	overhead                      resource.Quantity
 	nodeSelector                  map[string]string
+	volumes                       stackVolumeLayout
 	terminationGracePeriodSeconds int64
+}
+
+type stackVolumeLayout struct {
+	volumes []k8sv1.Volume
+	mounts  []k8sv1.VolumeMount
 }
 
 func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launcherPodRole, hookSidecarCount int) (stackRenderResult, error) {
@@ -45,8 +56,110 @@ func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launc
 		devices:                       t.inTreeStackDevices(),
 		overhead:                      calculateStackMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources),
 		nodeSelector:                  selectors.podNodeSelectors,
+		volumes:                       renderInTreeVolumeLayout(vmi),
 		terminationGracePeriodSeconds: launcherGracePeriodSeconds + gracePeriodPaddingSeconds,
 	}, nil
+}
+
+func renderInTreeVolumeLayout(vmi *v1.VirtualMachineInstance) stackVolumeLayout {
+	layout := stackVolumeLayout{
+		volumes: []k8sv1.Volume{emptyDirVolume("libvirt-runtime")},
+		mounts:  []k8sv1.VolumeMount{mountPath("libvirt-runtime", "/var/run/libvirt")},
+	}
+	backendStorage := inTreeBackendStorageLayout(vmi)
+	layout.volumes = append(layout.volumes, backendStorage.volumes...)
+	layout.mounts = append(layout.mounts, backendStorage.mounts...)
+
+	if hasHugePages(vmi) {
+		hugepages := inTreeHugepagesLayout()
+		layout.volumes = append(layout.volumes, hugepages.volumes...)
+		layout.mounts = append(layout.mounts, hugepages.mounts...)
+	}
+	if vmitrait.IsVMIVirtiofsEnabled(vmi) {
+		layout.volumes = append(layout.volumes, emptyDirVolume(virtiofs.VirtioFSContainers))
+		layout.mounts = append(layout.mounts, mountPath(virtiofs.VirtioFSContainers, virtiofs.VirtioFSContainersMountBaseDir))
+	}
+	return layout
+}
+
+func inTreeBackendStorageLayout(vmi *v1.VirtualMachineInstance) stackVolumeLayout {
+	var layout stackVolumeLayout
+	if !backendstorage.IsBackendStorageNeeded(vmi) {
+		return layout
+	}
+
+	if vmitrait.IsNonRoot(vmi) {
+		layout.volumes = append(layout.volumes,
+			emptyDirVolume("private-libvirt"),
+			emptyDirVolume("private-libvirt-qemu"))
+		layout.mounts = append(layout.mounts, k8sv1.VolumeMount{
+			Name:      "private-libvirt",
+			MountPath: filepath.Join(util.VirtPrivateDir, "libvirt"),
+		}, k8sv1.VolumeMount{
+			Name:      "private-libvirt-qemu",
+			MountPath: filepath.Join(util.VirtPrivateDir, "libvirt", "qemu"),
+		})
+	}
+
+	if util.HasDeclarativeVMState(vmi) {
+		layout.mounts = append(layout.mounts, k8sv1.VolumeMount{
+			Name:      backendStorageVolumeName,
+			ReadOnly:  false,
+			MountPath: util.VMStatePVCMountPath,
+		})
+		return layout
+	}
+
+	if tpm.HasPersistentDevice(&vmi.Spec) {
+		layout.mounts = append(layout.mounts, k8sv1.VolumeMount{
+			Name:      backendStorageVolumeName,
+			ReadOnly:  false,
+			MountPath: util.PathForSwtpm(vmi),
+			SubPath:   "swtpm",
+		}, k8sv1.VolumeMount{
+			Name:      backendStorageVolumeName,
+			ReadOnly:  false,
+			MountPath: util.PathForSwtpmLocalca(vmi),
+			SubPath:   "swtpm-localca",
+		})
+	}
+	if backendstorage.HasPersistentEFI(&vmi.Spec) {
+		layout.mounts = append(layout.mounts, k8sv1.VolumeMount{
+			Name:      backendStorageVolumeName,
+			ReadOnly:  false,
+			MountPath: util.PathForNVram(vmi),
+			SubPath:   "nvram",
+		})
+	}
+
+	layout.mounts = append(layout.mounts, k8sv1.VolumeMount{
+		Name:      backendStorageVolumeName,
+		ReadOnly:  false,
+		MountPath: cbt.PathForCBT(vmi),
+		SubPath:   cbt.CBTDirName,
+	})
+	if cbt.HasCBTStateEnabled(vmi.Status.ChangedBlockTracking) {
+		layout.mounts = append(layout.mounts, k8sv1.VolumeMount{
+			Name:      backendStorageVolumeName,
+			ReadOnly:  false,
+			MountPath: cbt.PathForBackupNBD(vmi),
+			SubPath:   cbt.BackupNBDSubPath,
+		})
+	}
+	return layout
+}
+
+func inTreeHugepagesLayout() stackVolumeLayout {
+	const hugepagesBasePath = "/dev/hugepages"
+	return stackVolumeLayout{
+		volumes: []k8sv1.Volume{{
+			Name: "hugetblfs-dir",
+			EmptyDir: &k8sv1.EmptyDirVolumeSource{
+				Medium: k8sv1.StorageMediumHugePages,
+			},
+		}},
+		mounts: []k8sv1.VolumeMount{mountPath("hugetblfs-dir", filepath.Join(hugepagesBasePath, "libvirt/qemu"))},
+	}
 }
 
 func (t *TemplateService) inTreeStackDevices() []k8sv1.ResourceName {
