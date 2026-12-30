@@ -24,6 +24,7 @@ import (
 
 type stackRenderResult struct {
 	compute                       k8sv1.Container
+	sidecars                      []k8sv1.Container
 	devices                       []k8sv1.ResourceName
 	overhead                      resource.Quantity
 	nodeSelector                  map[string]string
@@ -53,6 +54,7 @@ func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launc
 
 	return stackRenderResult{
 		compute:                       t.renderInTreeCompute(vmi, role, launcherGracePeriodSeconds, hookSidecarCount, verbosity),
+		sidecars:                      generateVirtioFSContainers(vmi, t.launcherImage, t.clusterConfig),
 		devices:                       t.inTreeStackDevices(),
 		overhead:                      calculateStackMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources),
 		nodeSelector:                  selectors.podNodeSelectors,

@@ -508,10 +508,7 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 		}
 	}
 
-	virtiofsContainers := generateVirtioFSContainers(vmi, t.launcherImage, t.clusterConfig)
-	if virtiofsContainers != nil {
-		containers = append(containers, virtiofsContainers...)
-	}
+	containers = append(containers, stack.sidecars...)
 
 	var sidecarVolumes []k8sv1.Volume
 	for i, requestedHookSidecar := range requestedHookSidecarList {
