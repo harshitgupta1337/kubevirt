@@ -8,14 +8,22 @@ import (
 )
 
 type stackRenderResult struct {
-	devices  []k8sv1.ResourceName
-	overhead resource.Quantity
+	devices      []k8sv1.ResourceName
+	overhead     resource.Quantity
+	nodeSelector map[string]string
 }
 
 func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance) stackRenderResult {
+	selectors := NodeSelectorRenderer{podNodeSelectors: make(map[string]string)}
+	for _, option := range t.stackNodeSelectorOptions(vmi) {
+		option(&selectors)
+	}
+	selectors.applyStackSelectors()
+
 	return stackRenderResult{
-		devices:  t.inTreeStackDevices(),
-		overhead: calculateStackMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources),
+		devices:      t.inTreeStackDevices(),
+		overhead:     calculateStackMemoryOverhead(t.clusterConfig, vmi, t.launcherHypervisorResources),
+		nodeSelector: selectors.podNodeSelectors,
 	}
 }
 

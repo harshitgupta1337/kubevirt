@@ -192,6 +192,29 @@ var _ = Describe("Template", func() {
 			Expect(second.calculatedMemoryOverhead).To(BeTrue())
 		})
 
+		// Common placement excludes CPU-model selectors, while the stack still overrides a conflicting VMI selector.
+		It("keeps stack selectors out of common placement options", func() {
+			config, kvStore, svc = configFactory(defaultArch)
+			vmi := libvmi.New(libvmi.WithCPUModel("Broadwell"), libvmi.WithDedicatedCPUPlacement())
+			vmi.Namespace = "default"
+			vmi.Spec.Architecture = "amd64"
+			modelLabel := v1.CPUModelLabel + "Broadwell"
+
+			common := NewNodeSelectorRenderer(
+				map[string]string{"placement": "user"}, nil, vmi.Spec.Architecture,
+				svc.commonNodeSelectorOptions(vmi, false)...,
+			).Render()
+			Expect(common).To(HaveKeyWithValue("placement", "user"))
+			Expect(common).To(HaveKeyWithValue(k8sv1.LabelArchStable, "amd64"))
+			Expect(common).To(HaveKeyWithValue(v1.CPUManager, "true"))
+			Expect(common).NotTo(HaveKey(modelLabel))
+
+			vmi.Spec.NodeSelector = map[string]string{modelLabel: "false"}
+			pod, err := svc.RenderLaunchManifest(vmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(modelLabel, "true"))
+		})
+
 		newMinimalWithContainerDisk := func(name string) *v1.VirtualMachineInstance {
 			vmi := api.NewMinimalVMI(name)
 			vmi.Annotations = map[string]string{v1.DeprecatedNonRootVMIAnnotation: ""}
