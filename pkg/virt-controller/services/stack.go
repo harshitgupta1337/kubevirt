@@ -37,7 +37,7 @@ type stackVolumeLayout struct {
 	mounts  []k8sv1.VolumeMount
 }
 
-func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launcherPodRole, hookSidecarCount int) (stackRenderResult, error) {
+func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launcherPodRole, migration MigrationContext, hookSidecarCount int) (stackRenderResult, error) {
 	verbosity, err := t.resolveLauncherLogVerbosity(vmi)
 	if err != nil {
 		return stackRenderResult{}, err
@@ -48,6 +48,15 @@ func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launc
 		option(&selectors)
 	}
 	selectors.applyStackSelectors()
+	if role == launcherPodMigrationTarget {
+		migrationSelectors, err := renderInTreeMigrationCPUSelectors(vmi, migration)
+		if err != nil {
+			return stackRenderResult{}, err
+		}
+		for key, value := range migrationSelectors {
+			selectors.podNodeSelectors[key] = value
+		}
+	}
 
 	const gracePeriodPaddingSeconds int64 = 15
 	launcherGracePeriodSeconds := gracePeriodInSeconds(vmi) + gracePeriodPaddingSeconds
@@ -61,6 +70,51 @@ func (t *TemplateService) renderStack(vmi *v1.VirtualMachineInstance, role launc
 		volumes:                       renderInTreeVolumeLayout(vmi),
 		terminationGracePeriodSeconds: launcherGracePeriodSeconds + gracePeriodPaddingSeconds,
 	}, nil
+}
+
+func renderInTreeMigrationCPUSelectors(vmi *v1.VirtualMachineInstance, migration MigrationContext) (map[string]string, error) {
+	selectors := make(map[string]string)
+	if cpu := vmi.Spec.Domain.CPU; cpu == nil || cpu.Model != v1.CPUModeHostModel {
+		return selectors, nil
+	}
+
+	if migration.Migration == nil {
+		return nil, fmt.Errorf("migration context is required to render host-model CPU selectors")
+	}
+
+	if !migration.Migration.IsDecentralizedTarget() {
+		for key, value := range migration.SourcePodNodeSelectors {
+			if strings.Contains(key, v1.CPUFeatureLabel) || strings.Contains(key, v1.SupportedHostModelMigrationCPU) {
+				selectors[key] = value
+			}
+		}
+		if len(selectors) != 0 {
+			return selectors, nil
+		}
+	}
+
+	hostCPUModel, hostModelLabelValue := "", ""
+	for key, value := range migration.SourceNodeLabels {
+		if after, ok := strings.CutPrefix(key, v1.HostModelCPULabel); ok {
+			hostCPUModel = after
+			hostModelLabelValue = value
+		}
+		if after, ok := strings.CutPrefix(key, v1.HostModelRequiredFeaturesLabel); ok {
+			selectors[v1.CPUFeatureLabel+after] = value
+		}
+	}
+	if hostCPUModel == "" {
+		return nil, fmt.Errorf("unable to locate host cpu model, does not contain label %q with information", v1.HostModelCPULabel)
+	}
+
+	hostModelSelector := v1.SupportedHostModelMigrationCPU + hostCPUModel
+	selectors[hostModelSelector] = hostModelLabelValue
+	if migration.Migration.IsDecentralizedTarget() {
+		log.Log.V(3).Infof("cpu model label selector (%q) defined for migration target pod", hostModelSelector)
+	} else {
+		log.Log.Object(vmi).V(5).Infof("cpu model label selector (%q) defined for migration target pod", hostModelSelector)
+	}
+	return selectors, nil
 }
 
 func renderInTreeVolumeLayout(vmi *v1.VirtualMachineInstance) stackVolumeLayout {

@@ -67,6 +67,60 @@ import (
 	"kubevirt.io/kubevirt/tools/vms-generator/utils"
 )
 
+var _ = Describe("Migration stack CPU selectors", func() {
+	It("reuses host-model selectors from the source pod after a prior migration", func() {
+		// Reusing the source selectors avoids adding source-node CPU labels that could block a later reverse migration.
+		vmi := libvmi.New()
+		vmi.Spec.Domain.CPU = &v1.CPU{Model: v1.CPUModeHostModel}
+		migration := &v1.VirtualMachineInstanceMigration{}
+		sourceSelectors := map[string]string{
+			v1.SupportedHostModelMigrationCPU + "Skylake-Client": "true",
+			v1.CPUFeatureLabel + "avx":                           "true",
+		}
+
+		selectors, err := renderInTreeMigrationCPUSelectors(vmi, MigrationContext{
+			Migration:              migration,
+			SourcePodNodeSelectors: sourceSelectors,
+		})
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(selectors).To(Equal(sourceSelectors))
+	})
+
+	It("builds host-model selectors from source-node labels for a first migration", func() {
+		// A first migration has no prior CPU selectors, so the target must match the source node's model and required features.
+		vmi := libvmi.New()
+		vmi.Spec.Domain.CPU = &v1.CPU{Model: v1.CPUModeHostModel}
+		migration := &v1.VirtualMachineInstanceMigration{}
+
+		selectors, err := renderInTreeMigrationCPUSelectors(vmi, MigrationContext{
+			Migration: migration,
+			SourceNodeLabels: map[string]string{
+				v1.HostModelCPULabel + "Skylake-Client":   "true",
+				v1.HostModelRequiredFeaturesLabel + "avx": "true",
+			},
+		})
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(selectors).To(Equal(map[string]string{
+			v1.SupportedHostModelMigrationCPU + "Skylake-Client": "true",
+			v1.CPUFeatureLabel + "avx":                           "true",
+		}))
+	})
+
+	It("returns an error when the source has no host-model label", func() {
+		// Without the source model label, rendering a host-model migration target cannot safely constrain scheduling.
+		vmi := libvmi.New()
+		vmi.Spec.Domain.CPU = &v1.CPU{Model: v1.CPUModeHostModel}
+
+		_, err := renderInTreeMigrationCPUSelectors(vmi, MigrationContext{
+			Migration: &v1.VirtualMachineInstanceMigration{},
+		})
+
+		Expect(err).To(MatchError(ContainSubstring("unable to locate host cpu model")))
+	})
+})
+
 var testHookSidecar = hooks.HookSidecar{
 	Image:           "test-image",
 	ImagePullPolicy: "test-policy",
@@ -422,7 +476,7 @@ var _ = Describe("Template", func() {
 						ResourceClaimName: new(dra.CPUResourceClaimName(vmiName)),
 					}))
 
-					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{Migration: migration})
 					Expect(err).To(MatchError(ErrCPUsFromDRANotMigratable))
 				})
 
@@ -435,7 +489,7 @@ var _ = Describe("Template", func() {
 					Expect(err).ToNot(HaveOccurred())
 
 					config, kvStore, svc = configFactory(defaultArch)
-					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					_, err = svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{Migration: migration})
 					Expect(err).To(MatchError(ErrCPUsFromDRANotMigratable))
 				})
 
@@ -447,7 +501,7 @@ var _ = Describe("Template", func() {
 					Expect(err).ToNot(HaveOccurred())
 					Expect(sourcePod.Spec.ResourceClaims).To(BeEmpty())
 
-					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{Migration: migration})
 					Expect(err).ToNot(HaveOccurred())
 					Expect(targetPod.Spec.ResourceClaims).To(BeEmpty())
 					Expect(targetPod.Spec.Containers[0].Resources.Claims).To(BeEmpty())
@@ -465,7 +519,7 @@ var _ = Describe("Template", func() {
 					config, kvStore, svc = configFactory(defaultArch)
 					enableFeatureGate(featuregate.CPUsWithDRAGate)
 
-					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod)
+					targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{Migration: migration})
 					Expect(err).ToNot(HaveOccurred())
 					Expect(targetPod.Spec.ResourceClaims).To(BeEmpty())
 					Expect(targetPod.Spec.Containers[0].Resources.Claims).To(BeEmpty())
@@ -4352,7 +4406,7 @@ var _ = Describe("Template", func() {
 				}
 
 				// Use RenderMigrationManifest to test the complete migration workflow
-				targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod)
+				targetPod, err := svc.RenderMigrationManifest(vmi, migration, sourcePod, MigrationContext{Migration: migration})
 				Expect(err).ToNot(HaveOccurred())
 				Expect(targetPod).ToNot(BeNil())
 
@@ -5455,7 +5509,7 @@ var _ = Describe("Template", func() {
 				vmi.Spec.Domain.Devices.TPM = &v1.TPMDevice{
 					Persistent: new(true),
 				}
-				pod, err := svc.RenderMigrationManifest(vmi, migration, &k8sv1.Pod{})
+				pod, err := svc.RenderMigrationManifest(vmi, migration, &k8sv1.Pod{}, MigrationContext{Migration: migration})
 				Expect(err).ToNot(HaveOccurred())
 
 				expectStateMounts(pod)
