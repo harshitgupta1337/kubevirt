@@ -96,6 +96,24 @@ High level resources for VMI can be:
 * VirtualMachine (VM) - StateFul VM that can be stopped and started while keeping the VM data and state.
 * VirtualMachineInstanceReplicaSet (VMIRS) - Similar to pods ReplicaSet, a group of ephemeral VMIs with similar configuration defined in a template.
 
+## Launcher Pod Rendering
+
+The virt-controller `TemplateService` coordinates launcher Pod rendering.
+It exposes three entrypoint functions for rendering a launcher pod:
+
+1. RenderLaunchManifest: for regular VMIs being newly created
+
+2. RenderMigrationManifest: for target launcher pod of VMI undergoing live migration 
+
+3. RenderLaunchManifestNoVm: to schedule a temporary pod so that Data Volumes with WaitForFirstConsumer can start the import process
+
+Each of these entrypoint functions internally call a core function `renderLaunchManifest`,
+which constructs the launcher pod. Launcher pod construction consists of a virtualization-stack-specific
+stage, where elements specific to Libvirt/QEMU are fetched - which includes the compute container,
+sidecar containers, hypervisor devices, memory overhead, node selectors and volumes/mount-points.
+Then the virtualization-stack-agnostic elements of the launcher pod are constructed, and final
+launcher pod is assembled.
+
 ## Native Workloads
 
 KubeVirt is deployed on top of a Kubernetes cluster.
